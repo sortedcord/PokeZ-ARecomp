@@ -28,7 +28,7 @@ It is built on **[LAS Recomp](https://github.com/peiikai/LASRecomp)** by Peiikai
 
 > [!NOTE]
 > **This is a fork: Intel Arc iGPU / Linux performance work.** It is [ZA Recomp](https://github.com/Hexveil404/PokeZ-ARecomp)
-> with eleven commits on top, made to play Pokémon Legends: Z-A smoothly on a laptop with an **Intel Arc integrated
+> with thirteen commits on top, made to play Pokémon Legends: Z-A smoothly on a laptop with an **Intel Arc integrated
 > GPU** under Linux. Everything else is upstream's. It isn't affiliated with upstream and isn't proposed there.
 > Releases and bug reports for the base project belong upstream; this fork has no releases, so
 > [build it from source](#linux-experimental).
@@ -57,6 +57,7 @@ Each commit has its own kill switch, and its message gives the measurements.
 | Change | Effect on the Arc 130T | Off with |
 |---|---|---|
 | Compute programs run in 32 lanes only when they use warp operations (Vulkan 1.3 device) | avoids the driver's register spills | `LARECOMP_VK_CS_SUBGROUP=1` |
+| Compute shaders as SPIR-V 1.5 on the Vulkan 1.3 device: ANV then compiles them at SIMD8, not SIMD32 | the default device 38 → 60 fps (crowd compute 13.6 → 1.5 ms) | `LARECOMP_VK_CS_SPIRV15=0` |
 | Compute programs skip the fast-copy lookup when that copy is off (integrated GPUs) | crowd compute 6.4 → 2.6 ms | `LARECOMP_VK_CS_HEAP_ONLY=0` |
 | The transform-feedback mirror off on integrated Intel GPUs | skinning 1.2–4.6 → 0.1–0.2 ms | `LARECOMP_VK_XFB_MIRROR=1` |
 | Shader translator: branch stacks packed two entries a variable | crowd compute 2.45 → 1.45 ms | `LARECOMP_SHADER_STACK_PACK=0` |
@@ -73,8 +74,10 @@ list applies to any GPU, but only to game version 2.0.2.
 
 ### What it means when you play (Intel Arc iGPU, Linux)
 
-- **Use the Vulkan 1.2 device.** Start the game with `LARECOMP_VK_COMPAT=sync`. ANV's Vulkan 1.3 path still runs
-  this game at about half the speed (~22 fps in the same place), because of how it compiles the crowd programs.
+- **Nothing to set for the GPU.** The default Vulkan 1.3 device now runs as fast as the 1.2 one
+  (`LARECOMP_VK_COMPAT=sync`): both 60 fps, 14 ms of GPU a frame. Upstream's 1.3 path ran at ~22 fps here, because a
+  SPIR-V 1.6 shader lets ANV compile the crowd programs at SIMD32, where they spill badly. A Vulkan 1.4 device would
+  take the same path.
 - **Turn on F1 > Compatibility > GPU overlap.** It lets the CPU prepare the next frame while the GPU draws: 43 → 56 fps
   by itself. It's off by default on Linux because the heap's write tracking isn't available there; it showed no
   glitches in hours of play here.
