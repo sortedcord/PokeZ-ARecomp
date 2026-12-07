@@ -6035,7 +6035,9 @@ static VkDescriptorBufferInfo gfast_info(void) {
 // window go to the heap as before; the window follows the sessions when they move (xm_prepare). LARECOMP_VK_XFB_MIRROR=0:
 // off, =1: on. Off by default on AMD GPUs (#22: an RX 9070 XT lost the device on an invalid GPU read in exactly these
 // skinning draws, with robust access on and submissions made one at a time) - their transform feedback goes to the
-// heap's import as before the mirror.
+// heap's import as before the mirror. Off by default on Intel's integrated GPUs too: no bus to save (the import is the
+// same memory), and each session's copy back ended its render pass - 50-100 one-draw passes a frame in Lumiose, 1.2-4.6
+// ms of GPU on an Arc 130T (0.1-0.2 ms without; GPU per frame 17.9 -> 16.4 ms).
 #define XM_SIZE (128ull << 20)  // (64 MB: after going to another area, the sessions spanned 77 MB)
 #define XM_CHUNK 256ull
 static VkBuffer xm_buf;
@@ -6057,9 +6059,11 @@ static bool xm_on(void) {
     if (on < 0) {
         const char *e = ENV("LARECOMP_VK_XFB_MIRROR");
         int cs = g_settings.gpu_compat[GPU_XFB_MIRROR];  // (F1 > Compatibility)
-        on = e ? atoi(e) != 0 : cs != GPU_AUTO ? cs == GPU_ON : g_vk.props.vendorID != 0x1002;
+        bool intel_igpu = g_vk.props.vendorID == 0x8086 && g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        on = e ? atoi(e) != 0 : cs != GPU_AUTO ? cs == GPU_ON : g_vk.props.vendorID != 0x1002 && !intel_igpu;
         if (!on && !e) LOG("[vk] transform feedback mirror off (%s; LARECOMP_VK_XFB_MIRROR=1: on)\n",
-                           cs == GPU_OFF ? "F1 > Compatibility" : "this AMD GPU, F1 > Compatibility to turn it on");
+                           cs == GPU_OFF ? "F1 > Compatibility" : intel_igpu ? "integrated Intel GPU, F1 > Compatibility to turn it on"
+                                                              : "this AMD GPU, F1 > Compatibility to turn it on");
     }
     return on && g_vk.host_import;
 }
