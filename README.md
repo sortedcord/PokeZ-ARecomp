@@ -26,6 +26,88 @@ It is built on **[LAS Recomp](https://github.com/peiikai/LASRecomp)** by Peiikai
 > [!IMPORTANT]
 > **You need your own copy of the game.** ZA Recomp does not include any game files, code, assets or fonts.
 
+> [!NOTE]
+> **This is a fork: Intel Arc iGPU / Linux performance work.** It is [ZA Recomp](https://github.com/Hexveil404/PokeZ-ARecomp)
+> with eleven commits on top, made to play Pokémon Legends: Z-A smoothly on a laptop with an **Intel Arc integrated
+> GPU** under Linux. Everything else is upstream's. It isn't affiliated with upstream and isn't proposed there.
+> Releases and bug reports for the base project belong upstream; this fork has no releases, so
+> [build it from source](#linux-experimental).
+
+## What this fork changes
+
+On an **Intel Arc 130T** (Core Ultra 5 225H laptop, Arch Linux, Mesa 26.2 ANV), Lumiose's wild area at 1080p with SMAA,
+ambient occlusion and water reflections on went from **~41 fps to a steady 60 fps on AC**, with the same settings. The
+GPU's frame got about a third shorter, and the CPU got some room back.
+
+| | Upstream (`pokemon-za` at fefec26) | This fork |
+|---|---|---|
+| Lumiose wild area, 1080p, AO + SMAA + water | ~41 fps | **60 fps**, 1% lows ~59 |
+| GPU time per frame (game passes) | 20.1 ms | **~13.8 ms** |
+| Crowd compute (3 dispatches a frame) | 6.4 ms | 1.4 ms |
+| Character skinning | 1.2–4.6 ms | 0.1–0.2 ms |
+| CPU, whole process | — | ~10% less |
+
+All numbers come from recorded input replayed on the same save, A/B against the previous commit with the runs
+interleaved, on AC at the GPU's full 2200 MHz.
+
+### The changes
+
+Each commit has its own kill switch, and its message gives the measurements.
+
+| Change | Effect on the Arc 130T | Off with |
+|---|---|---|
+| Compute programs run in 32 lanes only when they use warp operations (Vulkan 1.3 device) | avoids the driver's register spills | `LARECOMP_VK_CS_SUBGROUP=1` |
+| Compute programs skip the fast-copy lookup when that copy is off (integrated GPUs) | crowd compute 6.4 → 2.6 ms | `LARECOMP_VK_CS_HEAP_ONLY=0` |
+| The transform-feedback mirror off on integrated Intel GPUs | skinning 1.2–4.6 → 0.1–0.2 ms | `LARECOMP_VK_XFB_MIRROR=1` |
+| Shader translator: branch stacks packed two entries a variable | crowd compute 2.45 → 1.45 ms | `LARECOMP_SHADER_STACK_PACK=0` |
+| Shader translator: min / max / saturate as SPIR-V `NMin` / `NMax` / `NClamp` (same NaN rules, fewer instructions) | −0.40 ms a frame | `LARECOMP_SHADER_NAN_OPS=0` |
+| Draws whose textures are all at 1x use a pipeline without the render-scale helpers | −0.28 ms a frame | `LARECOMP_VK_RSC_VARIANT=0` |
+| A depth buffer sampled but not written is read in place, not copied first (decals, the half-size pass) | −0.52 ms a frame | `LARECOMP_VK_DEPTH_INPLACE=0` |
+| Static textures checked for changes 1 frame in 32 instead of 1 in 8 | render thread −9% | `LARECOMP_TEX_RECHECK_EVERY=8` |
+| 2.0.2's hot "giant" game functions built at `-O1` instead of `-O0` (the list only had 2.0.0's) | game threads −6%, process −7% | — |
+| GPU profiler: passes named by their real colour and depth targets | diagnostics | — |
+| GLSL dumps carry each shader's hash | diagnostics | — |
+
+All the rendering changes are limited to **Intel GPUs**: AMD and NVIDIA run exactly as upstream does. The hot-giants
+list applies to any GPU, but only to game version 2.0.2.
+
+### What it means when you play (Intel Arc iGPU, Linux)
+
+- **Use the Vulkan 1.2 device.** Start the game with `LARECOMP_VK_COMPAT=sync`. ANV's Vulkan 1.3 path still runs
+  this game at about half the speed (~22 fps in the same place), because of how it compiles the crowd programs.
+- **Turn on F1 > Compatibility > GPU overlap.** It lets the CPU prepare the next frame while the GPU draws: 43 → 56 fps
+  by itself. It's off by default on Linux because the heap's write tracking isn't available there; it showed no
+  glitches in hours of play here.
+- **On AC:** 60 fps in the city and the wild area at 1080p, 100% resolution, SMAA, AO and water on, with ~2.9 ms of
+  GPU headroom.
+- **On battery:** expect ~25–30 fps with those settings. The laptop's CPU slows down a lot, and the game's own logic
+  (~20 ms a frame per thread, mostly waiting on memory) then runs over budget, so the game falls to its 30 fps mode.
+  Better translation can't fix that. For battery play, 75% resolution, the 30 fps mode and ambient occlusion off give
+  a steady 30.
+- **Wayland or X11** (`SDL_VIDEO_DRIVER`) makes no measurable difference.
+
+### Not tested
+
+- Intel UHD and other non-Arc Intel GPUs.
+- Windows' Intel driver.
+- The Switch 2 Edition.
+- Battles and later areas, played at length.
+- Render scales other than 100%, Dynamic resolution and HD texture packs, with the Intel paths on. Those draws should
+  keep the normal pipeline.
+
+The depth-in-place change hasn't been run under Vulkan's synchronization validation layer.
+
+### Tried and dropped (measured, no gain)
+
+- Narrower barriers between passes: 0.4 ms of GPU work, but no shorter frames.
+- Robust buffer access off: ~0.15 ms, within noise.
+- Command-stream prefetching: no change.
+- Caching translated command lists: only 37% of them repeat from frame to frame.
+- Keeping every guest register in host registers: no change, because the game threads wait on memory, not registers.
+- `-O2` for the game code: −5% CPU. It's left at upstream's `-O1`, because changing it makes everyone recompile.
+- A hand-written lighting shader: estimated at ≤0.2 ms, and it would mean shipping code derived from the game's.
+
+
 ## Contents
 
 - [Screenshots](#screenshots)
