@@ -360,7 +360,8 @@ static void fences_add(Fences *f, uint64_t guest) {
     }
     f->p[f->n++] = guest;
 }
-static void prescan(uint64_t handle, Fences *f, int depth) {
+// Every record walked (lists not recorded with the chain below; LARECOMP_PRESCAN_WALK=1).
+static void prescan_walk(uint64_t handle, Fences *f, int depth) {
     uint64_t p = handle;
     for (int guard = 0; guard < 10000000; guard++) {
         const CmdRec *r = (const CmdRec *)(uintptr_t)p;
@@ -369,7 +370,7 @@ static void prescan(uint64_t handle, Fences *f, int depth) {
         case CMD_JUMP: p = r->x[0]; continue;
         case CMD_CALL: {
             const uint64_t *h = (const uint64_t *)r->extra;
-            for (uint64_t i = 0; i < r->x[0] && depth < 8; i++) prescan(h[i], f, depth + 1);
+            for (uint64_t i = 0; i < r->x[0] && depth < 8; i++) prescan_walk(h[i], f, depth + 1);
             break;
         }
         case CMD_FENCE_SYNC:
@@ -379,6 +380,41 @@ static void prescan(uint64_t handle, Fences *f, int depth) {
         }
         p += r->size;
     }
+}
+// cmdbuf.c list_link chains a list's fence and call records from its first one as they are recorded: only they are
+// read here, not the whole list (walking a frame's command stream, written by other cores at 80+ bytes a record, was
+// 64% of Pokémon Z-A's submitting thread - 22% of a core, 9% with the chain; the process's cycles a frame 195 M ->
+// 184 M, Arc 130T, Lumiose). The same records in the same order as the walk finds.
+// LARECOMP_PRESCAN_WALK=1: the walk, as before; =2: both, compared (the log names a list where they differ).
+static void prescan_chain(uint64_t handle, Fences *f, int depth) {
+    const CmdRec *h = (const CmdRec *)(uintptr_t)handle;
+    if (h->op != CMD_BARRIER || h->x[6] != CMD_LIST_MARK) { prescan_walk(handle, f, depth); return; }
+    for (const CmdRec *r = (const CmdRec *)(uintptr_t)h->x[4]; r; r = (const CmdRec *)(uintptr_t)r->x[6]) {
+        if (r->op == CMD_FENCE_SYNC) {
+            if (r->x[1]) fences_add(f, r->x[1]);
+        } else if (r->op == CMD_CALL) {
+            const uint64_t *hs = (const uint64_t *)r->extra;
+            for (uint64_t i = 0; i < r->x[0] && depth < 8; i++) prescan_chain(hs[i], f, depth + 1);
+        } else break;  // (not a record of the chain: the memory was written since - nothing more of it to trust)
+    }
+}
+static void prescan(uint64_t handle, Fences *f, int depth) {
+    static int mode = -1;
+    if (mode < 0) mode = getenv("LARECOMP_PRESCAN_WALK") ? atoi(getenv("LARECOMP_PRESCAN_WALK")) : 0;
+    if (mode == 1) { prescan_walk(handle, f, depth); return; }
+    int n0 = f->n;
+    prescan_chain(handle, f, depth);
+    if (mode != 2) return;
+    Fences w = {.n = 0, .cap = 32};
+    w.p = w.v;
+    prescan_walk(handle, &w, depth);
+    static _Atomic int nlists, nbad;
+    int k = atomic_fetch_add(&nlists, 1) + 1;
+    bool same = w.n == f->n - n0 && !memcmp(w.p, f->p + n0, sizeof *w.p * (size_t)w.n);
+    if (!same && atomic_fetch_add(&nbad, 1) < 20)
+        LOG("[rq] prescan check: list %llx: the chain has %d fence(s), the walk %d\n", (unsigned long long)handle, f->n - n0, w.n);
+    if (k % 20000 == 0) LOG("[rq] prescan check: %d lists compared, %d differ\n", k, atomic_load(&nbad));
+    if (w.p != w.v) free(w.p);
 }
 
 // A call's lists as one item: translated in a row and submitted together (backend_execute_batch - Pokémon Z-A hands

@@ -124,6 +124,7 @@ typedef struct {
     float f[4];         // s0..s3 of the call
     uint8_t extra[];
 } CmdRec;
+#define CMD_LIST_MARK 0x4C49535431ull  // (cmdbuf.c list_link: a list's first record, with its fence / call records chained)
 
 enum {
     CMD_END = 0, CMD_JUMP, CMD_CALL,

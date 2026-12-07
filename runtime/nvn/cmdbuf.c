@@ -126,10 +126,25 @@ static CmdRec *rec(Cpu *c, NvnCmdBuf *cb, uint32_t op, uint32_t extra) {
     return r;
 }
 
+// The list's fence and call records, chained from its first record (rqueue.c prescan needs the fences of a list and of
+// the lists it calls when it is queued, on the game's thread: walking every record for them - a frame's whole command
+// stream, 80+ bytes a record, written by other cores - took 64% of Pokémon Z-A's submitting thread, ~2 ms a frame).
+// The first record is ours (the barrier below, which no backend reads): x[6] the mark, x[4] the first such record,
+// x[5] the last; each of them names the next in its x[6] (x7 of the call: neither takes that many arguments).
+static void list_link(NvnCmdBuf *cb, CmdRec *r) {
+    r->x[6] = 0;
+    CmdRec *h = (CmdRec *)(uintptr_t)cb->start;
+    if (!cb->recording || !h || h->op != CMD_BARRIER || h->x[6] != CMD_LIST_MARK) return;
+    if (h->x[5]) ((CmdRec *)(uintptr_t)h->x[5])->x[6] = (uint64_t)(uintptr_t)r;
+    else h->x[4] = (uint64_t)(uintptr_t)r;
+    h->x[5] = (uint64_t)(uintptr_t)r;
+}
+
 NVN(nvnCommandBufferBeginRecording) {
     NvnCmdBuf *cb = cb_of(A(0));
     cb->recording = true;
-    rec(c, cb, CMD_BARRIER, 0);  // makes sure memory exists; the list starts here
+    CmdRec *h = rec(c, cb, CMD_BARRIER, 0);  // makes sure memory exists; the list starts here
+    h->x[6] = CMD_LIST_MARK;                 // (list_link: its fence / call records hang from it)
     cb->start = cb->mem + cb->used - sizeof(CmdRec);
 }
 NVN(nvnCommandBufferEndRecording) {
@@ -514,7 +529,8 @@ NVN(nvnCommandBufferUpdateUniformBuffer) { record_copy(c, CMD_UPDATE_UNIFORM_BUF
 NVN(nvnCommandBufferFenceSync) {
     // work executes at submit time, so the sync is satisfied once this list has run
     Snap s = snap(c);
-    record(c, CMD_FENCE_SYNC, 0, &s);
+    CmdRec *r = record(c, CMD_FENCE_SYNC, 0, &s);
+    list_link(cb_of(s.x[0]), r);
 }
 PLAIN(nvnCommandBufferWaitSync, CMD_WAIT_SYNC)
 PLAIN(nvnCommandBufferBarrier, CMD_BARRIER)
@@ -523,7 +539,11 @@ PLAIN(nvnCommandBufferWaitEvent, CMD_WAIT_EVENT)
 PLAIN(nvnCommandBufferReportCounter, CMD_REPORT_COUNTER)
 NVN(nvnCommandBufferReportValue) { (void)c; static int seen_; if (!seen_++ && ENV("LARECOMP_LOG_NOOP")) LOG("[nvn] no-op called: nvnCommandBufferReportValue\n"); }
 NVN(nvnCommandBufferResetCounter) { (void)c; static int seen_; if (!seen_++ && ENV("LARECOMP_LOG_NOOP")) LOG("[nvn] no-op called: nvnCommandBufferResetCounter\n"); }
-NVN(nvnCommandBufferCallCommands) { record_copy(c, CMD_CALL, 2, (uint32_t)A(1) * 8); }
+NVN(nvnCommandBufferCallCommands) {
+    uint64_t cb = A(0);
+    CmdRec *r = record_copy(c, CMD_CALL, 2, (uint32_t)A(1) * 8);
+    list_link(cb_of(cb), r);
+}
 // CopyCommands COPIES the lists into this command buffer: the game may record new commands into their memory right
 // after (Z-A does). Recorded as a call, the submission later ran whatever had been written there since - draws with
 // another list's index buffers, the stretched sheets and beams. The records are copied here (following the lists'
@@ -531,8 +551,8 @@ NVN(nvnCommandBufferCallCommands) { record_copy(c, CMD_CALL, 2, (uint32_t)A(1) *
 NVN(nvnCommandBufferCopyCommands) {
     static int as_call = -1;
     if (as_call < 0) as_call = ENV("LARECOMP_COPYCMDS_AS_CALL") ? 1 : 0;
-    if (as_call) { record_copy(c, CMD_CALL, 2, (uint32_t)A(1) * 8); return; }
     Snap s = snap(c);
+    if (as_call) { list_link(cb_of(s.x[0]), record_copy(c, CMD_CALL, 2, (uint32_t)s.x[1] * 8)); return; }
     NvnCmdBuf *cb = cb_of(s.x[0]);
     uint64_t n = s.x[1];
     const uint64_t *hs = (const uint64_t *)(uintptr_t)s.x[2];
@@ -549,6 +569,7 @@ NVN(nvnCommandBufferCopyCommands) {
             CmdRec *dst = rec(c, cb, src->op, size - (uint32_t)sizeof(CmdRec));
             memcpy(dst, src, size);
             dst->size = size;
+            if (dst->op == CMD_FENCE_SYNC || dst->op == CMD_CALL) list_link(cb, dst);  // (the copy is this list's own)
             p += size;
         }
     }
