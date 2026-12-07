@@ -1977,13 +1977,19 @@ static void begin_pass(void) {
                 (void *)st.rt.depth);
     }
     if (g_gpuprof_frame) {
-        NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
+        // (the first colour target bound: Z-A's G-buffer pass leaves slot 0 empty and draws into 1-4, which read as
+        // "color 0x0" - a depth-only pass - before)
+        NvnTexture *t0 = NULL;
+        int nbound = 0;
+        for (int i = 0; i < st.rt.ncolor; i++)
+            if (st.rt.color[i]) { nbound++; if (!t0) t0 = st.rt.color[i]; }
         // (color: the game's size for the target; drawn: what is rendered - the render scale applied, as the pass's area)
         const TexBackend *tb = t0 ? t0->backend : NULL;
         float dsx = tb && tb->scalable ? tb->sx : 1, dsy = tb && tb->scalable ? tb->sy : 1;
-        gp_mark(cb, "pass: %d color %ux%u (drawn %.0fx%.0f) fmt %#x, depth %s", st.rt.ncolor, t0 ? t0->width : 0,
-                t0 ? t0->height : 0, t0 ? t0->width * dsx : 0, t0 ? t0->height * dsy : 0, t0 ? t0->format : 0,
-                st.rt.depth ? "yes" : "no");
+        char dz[48] = "no";  // (the depth target's size: depth-only passes have no colour to name them by)
+        if (st.rt.depth) snprintf(dz, sizeof dz, "yes %ux%u%s", st.rt.depth->width, st.rt.depth->height, st.rt.depth->target == 4 ? " array" : "");
+        gp_mark(cb, "pass: %d color %ux%u (drawn %.0fx%.0f) fmt %#x, depth %s", nbound, t0 ? t0->width : 0,
+                t0 ? t0->height : 0, t0 ? t0->width * dsx : 0, t0 ? t0->height * dsy : 0, t0 ? t0->format : 0, dz);
     }
     VkRenderingAttachmentInfo ca[8], da = {0}, sa = {0};
     uint32_t w = 0, minw = UINT32_MAX, minh = UINT32_MAX;  // w: first attachment seen
