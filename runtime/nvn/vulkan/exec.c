@@ -6989,20 +6989,52 @@ typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3], sha
 // counts the visible instances of a batch with ballot + a leader's atomicAdd); AMD drivers run compute in 64-lane waves by default (RADV), where those counts are wrong:
 // whole parts of a scene (walls, arches, lamps, their shadows) were culled, and the translated shader could hang the GPU. Vulkan 1.3 requires the subgroup size control;
 // where the device cannot run 32 lanes (min > 32) nothing changes. LARECOMP_VK_CS_SUBGROUP=0: the driver's choice.
+// Intel (ANV, Arc 130T): 32 lanes are SIMD32 there, and a translated program keeps ~90 values live (Maxwell's
+// registers) - 4 GRFs each at SIMD32: the game's twelve cached compute programs spilled 1450-1900 times and ran 3.5x
+// the instructions (pipeline statistics: 24-33k instructions at SIMD32 against 6.3-9.4k at the driver's SIMD8, no
+// spills). They use no lane, vote, ballot, shuffle or shared memory (cs_uses_warp), so on Intel only the programs that
+// do get the 32 lanes. (Lumiose's three crowd programs do - warp-aggregated atomics: ballot, the leader's atomicAdd,
+// a shuffle from it - and keep them: 35-49k instructions and 2600-3500 spills at SIMD32. The Vulkan 1.2 device asks
+// for no size: the driver runs them at SIMD8, which that pattern is correct at.) LARECOMP_VK_CS_SUBGROUP=1: every
+// program (as on the other GPUs), =warp: only those on any GPU.
+static int cs_subgroup_mode = -1;  // (0 driver's choice, 1 every program, 2 the programs with warp operations)
 static bool cs_subgroup32(void) {
     static int ok = -1;
     if (ok < 0) {
         const char *e = ENV("LARECOMP_VK_CS_SUBGROUP");
         ok = 0;
-        if (g_vkc.api >= VK_API_VERSION_1_3 && !(e && !strcmp(e, "0"))) {
+        cs_subgroup_mode = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "1") ? 1 : e && !strcmp(e, "warp") ? 2 : g_vk.props.vendorID == 0x8086 ? 2 : 1;
+        if (g_vkc.api >= VK_API_VERSION_1_3 && cs_subgroup_mode) {
             VkPhysicalDeviceSubgroupSizeControlProperties sgp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
             VkPhysicalDeviceProperties2 pp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sgp};
             vkGetPhysicalDeviceProperties2(g_vk.phys, &pp);
             ok = sgp.minSubgroupSize <= 32 && sgp.maxSubgroupSize >= 32 && (sgp.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
-            LOG("[vk] compute subgroup sizes %u..%u: %s\n", sgp.minSubgroupSize, sgp.maxSubgroupSize, ok ? "compute programs run in 32 lanes" : "left to the driver");
+            LOG("[vk] compute subgroup sizes %u..%u: %s\n", sgp.minSubgroupSize, sgp.maxSubgroupSize,
+                !ok ? "left to the driver" : cs_subgroup_mode == 2 ? "compute programs with warp operations run in 32 lanes, the others as the driver picks (LARECOMP_VK_CS_SUBGROUP=1: all in 32)"
+                                                                : "compute programs run in 32 lanes");
         }
     }
     return ok;
+}
+// Whether a translated compute program depends on its subgroup: its body (past the prelude, which defines the warp
+// helpers for every program) names a lane, vote, ballot, shuffle or quad helper, a subgroup built-in, or shared memory
+// (warp-synchronous code may lean on 32 lanes in step). Any of them: 32 lanes.
+static bool cs_uses_warp(const char *src) {
+    static const char *const id[] = {"w32", "wlane", "wbase", "wballot", "wall", "wany", "wequal", "wshfl", "wup", "wdown", "wxor", "fswzadd", "smem"};
+    const char *p = src ? strstr(src, "\nvoid main()") : NULL;
+    if (!p) return true;
+#define CS_ID0(ch) ((((ch) | 32) >= 'a' && ((ch) | 32) <= 'z') || (ch) == '_')
+    while (*p) {
+        if (!CS_ID0(*p)) { p++; continue; }
+        const char *s = p;
+        while (CS_ID0(*p) || (*p >= '0' && *p <= '9')) p++;
+        size_t n = (size_t)(p - s);
+        if ((n >= 8 && !memcmp(s, "subgroup", 8)) || (n >= 11 && !memcmp(s, "gl_Subgroup", 11))) return true;
+        for (size_t i = 0; i < sizeof id / sizeof id[0]; i++)
+            if (strlen(id[i]) == n && !memcmp(s, id[i], n)) return true;
+    }
+#undef CS_ID0
+    return false;
 }
 
 static void build_compute(void *arg) {
@@ -7029,8 +7061,13 @@ static void build_compute(void *arg) {
     VkSpecializationInfo spec = {3, me, 12, cp->local};
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req32 = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
                                                                  .requiredSubgroupSize = 32};
+    bool lanes32 = cs_subgroup32() && (cs_subgroup_mode == 1 || cs_uses_warp(cp->si->msl));
+    if (cs_subgroup32() && !lanes32) {
+        static _Atomic int nlog;
+        if (atomic_fetch_add(&nlog, 1) < 8) LOG("[compute] cs %llx: no warp operations, the driver's subgroup size\n", (unsigned long long)cp->code);
+    }
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = cs_subgroup32() ? &req32 : NULL,
+                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = lanes32 ? &req32 : NULL,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main",
                                                 .pSpecializationInfo = &spec},
                                       .layout = cp->p.layout};
