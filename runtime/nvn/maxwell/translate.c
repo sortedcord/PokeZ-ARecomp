@@ -48,6 +48,13 @@ bool maxwell_cs_uniform_pc;
 // each access (3346-4514 v_readlane); by address and without the gfind search: 42-51 KB, 714-960. The address,
 // unlike a descriptor, has no 2 GB offset limit (the reason for the windows, #146-#151).
 bool maxwell_gmem_bda;
+// (GLSL) The state machine's SSY / PBK stacks packed two entries to a variable (16 bits each: every target is inside
+// the program's 64 KB, 0x10000 at most - a program pushing anything wider keeps the 16 scalars): 8 variables a stack
+// instead of 16, shifted by 16 bits on push / pop, the deepest entry kept on pop as before - the same values. Intel's
+// compiler kept all 32 scalars live across the switch: Lumiose's three crowd programs on an Arc 130T spilled 218-641
+// times at SIMD8 (ANV pipeline statistics), 25-409 packed; their GPU time 2.45 -> 1.45 ms a frame. Set by exec.c
+// (translate_globals_set: Intel GPUs); part of the translation cache key. LARECOMP_SHADER_STACK_PACK=0/1 overrides.
+bool maxwell_stack_pack;
 bool maxwell_quad_ops;  // (vk_exec_init: the device has quad subgroup operations in fragment shaders)
 int maxwell_gather_bias_default;  // (vk_exec_init: the sub-texel bits on AMD / Intel Windows; gather_bias)
 bool maxwell_quad_deriv_default;  // (vk_exec_init: AMD; quad_deriv)
@@ -2707,6 +2714,67 @@ static bool glsl_flatten(Ctx *c, const char *body, Str *out) {
     return ok;
 }
 
+// the packed stacks (maxwell_stack_pack) on? LARECOMP_SHADER_STACK_PACK=0/1, else the runtime's choice
+static bool stack_pack_on(void) {
+    static int e = -2;
+    if (e == -2) { const char *v = getenv("LARECOMP_SHADER_STACK_PACK"); e = v ? atoi(v) != 0 : -1; }
+    return e >= 0 ? e : maxwell_stack_pack;
+}
+
+// The state machine's body with packed stacks (maxwell_stack_pack): emit_insn's push and pop chains rewritten,
+// word k holding entries 2k (low half) and 2k + 1. false: a push of a target past 16 bits, or another use of the
+// stack variables - the body as it is then.
+static char sk_push[2][400], sk_pop[2][400], sk_ppush[2][600], sk_ppop[2][600];
+static void stack_pack_init(void) {  // (the chains as emit_insn writes them, and their packed forms)
+    for (int st = 0; st < 2; st++) {
+        const char *n = st ? "pbk" : "ssy";
+        int o = 0;
+        for (int i = 15; i >= 1; i--) o += snprintf(sk_push[st] + o, sizeof sk_push[st] - o, "%s_%d = %s_%d; ", n, i, n, i - 1);
+        snprintf(sk_push[st] + o, sizeof sk_push[st] - o, "%s_0 = ", n);
+        o = snprintf(sk_pop[st], sizeof sk_pop[st], "pc = %s_0;", n);
+        for (int i = 0; i < 15; i++) o += snprintf(sk_pop[st] + o, sizeof sk_pop[st] - o, " %s_%d = %s_%d;", n, i, n, i + 1);
+        o = 0;
+        for (int k = 7; k >= 1; k--)
+            o += snprintf(sk_ppush[st] + o, sizeof sk_ppush[st] - o, "%sw%d = (%sw%d << 16) | (%sw%d >> 16); ", n, k, n, k, n, k - 1);
+        snprintf(sk_ppush[st] + o, sizeof sk_ppush[st] - o, "%sw0 = (%sw0 << 16) | ", n, n);
+        o = snprintf(sk_ppop[st], sizeof sk_ppop[st], "pc = %sw0 & 0xFFFFu;", n);
+        for (int k = 0; k < 7; k++)
+            o += snprintf(sk_ppop[st] + o, sizeof sk_ppop[st] - o, " %sw%d = (%sw%d >> 16) | (%sw%d << 16);", n, k, n, k, n, k + 1);
+        snprintf(sk_ppop[st] + o, sizeof sk_ppop[st] - o, " %sw7 = (%sw7 >> 16) | (%sw7 & 0xFFFF0000u);", n, n, n);
+    }
+}
+static bool glsl_pack_stacks(const char *body, Str *out) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, stack_pack_init);
+    const char *p = body;
+    while (*p) {
+        int k = -1, isp = 0;
+        const char *a = NULL;
+        for (int st = 0; st < 2; st++) {
+            const char *x = strstr(p, sk_push[st]), *y = strstr(p, sk_pop[st]);
+            if (x && (!a || x < a)) a = x, k = st, isp = 1;
+            if (y && (!a || y < a)) a = y, k = st, isp = 0;
+        }
+        if (!a) { sp(out, "%s", p); break; }
+        sp(out, "%.*s", (int)(a - p), p);
+        if (isp) {
+            a += strlen(sk_push[k]);
+            char *e;
+            unsigned long v = strtoul(a, &e, 10);
+            if (e == a || e[0] != 'u' || v > 0xFFFF) return false;
+            sp(out, "%s%luu", sk_ppush[k], v);
+            p = e + 1;
+        } else {
+            sp(out, "%s", sk_ppop[k]);
+            p = a + strlen(sk_pop[k]);
+        }
+    }
+    // (nothing else may name the 16 scalars)
+    for (const char *q = out->buf ? out->buf : ""; (q = strstr(q, "_")); q++)
+        if (q >= out->buf + 3 && (!strncmp(q - 3, "ssy_", 4) || !strncmp(q - 3, "pbk_", 4)) && q[1] >= '0' && q[1] <= '9') return false;
+    return true;
+}
+
 // the straight-line form on? LARECOMP_SHADER_FLAT=0/1, else the runtime's default (shader.h maxwell_flat_default)
 static int maxwell_flat_on(void) {
     static int on = -1;
@@ -2979,7 +3047,16 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         free(flat.buf);
     } else if (any_branch) {
         free(flat.buf);
-        sp(&s, "  uint pc = 8u; uint ssy_0 = 0u; uint ssy_1 = 0u; uint ssy_2 = 0u; uint ssy_3 = 0u; uint ssy_4 = 0u; uint ssy_5 = 0u; uint ssy_6 = 0u; uint ssy_7 = 0u; uint ssy_8 = 0u; uint ssy_9 = 0u; uint ssy_10 = 0u; uint ssy_11 = 0u; uint ssy_12 = 0u; uint ssy_13 = 0u; uint ssy_14 = 0u; uint ssy_15 = 0u; uint pbk_0 = 0u; uint pbk_1 = 0u; uint pbk_2 = 0u; uint pbk_3 = 0u; uint pbk_4 = 0u; uint pbk_5 = 0u; uint pbk_6 = 0u; uint pbk_7 = 0u; uint pbk_8 = 0u; uint pbk_9 = 0u; uint pbk_10 = 0u; uint pbk_11 = 0u; uint pbk_12 = 0u; uint pbk_13 = 0u; uint pbk_14 = 0u; uint pbk_15 = 0u; uint pcnt_0 = 0u;\n");
+        Str packed = {0};
+        if (stack_pack_on() && glsl_pack_stacks(body.buf ? body.buf : "", &packed)) {
+            free(body.buf);
+            body = packed;
+            sp(&s, "  uint pc = 8u; uint ssyw0 = 0u; uint ssyw1 = 0u; uint ssyw2 = 0u; uint ssyw3 = 0u; uint ssyw4 = 0u; uint ssyw5 = 0u; uint ssyw6 = 0u; uint ssyw7 = 0u; "
+                   "uint pbkw0 = 0u; uint pbkw1 = 0u; uint pbkw2 = 0u; uint pbkw3 = 0u; uint pbkw4 = 0u; uint pbkw5 = 0u; uint pbkw6 = 0u; uint pbkw7 = 0u; uint pcnt_0 = 0u;  // (packed stacks: glsl_pack_stacks)\n");
+        } else {
+            free(packed.buf);
+            sp(&s, "  uint pc = 8u; uint ssy_0 = 0u; uint ssy_1 = 0u; uint ssy_2 = 0u; uint ssy_3 = 0u; uint ssy_4 = 0u; uint ssy_5 = 0u; uint ssy_6 = 0u; uint ssy_7 = 0u; uint ssy_8 = 0u; uint ssy_9 = 0u; uint ssy_10 = 0u; uint ssy_11 = 0u; uint ssy_12 = 0u; uint ssy_13 = 0u; uint ssy_14 = 0u; uint ssy_15 = 0u; uint pbk_0 = 0u; uint pbk_1 = 0u; uint pbk_2 = 0u; uint pbk_3 = 0u; uint pbk_4 = 0u; uint pbk_5 = 0u; uint pbk_6 = 0u; uint pbk_7 = 0u; uint pbk_8 = 0u; uint pbk_9 = 0u; uint pbk_10 = 0u; uint pbk_11 = 0u; uint pbk_12 = 0u; uint pbk_13 = 0u; uint pbk_14 = 0u; uint pbk_15 = 0u; uint pcnt_0 = 0u;\n");
+        }
         sp(&s, "  bool exit_now = false;\n");
         bool report = maxwell_guard_word && c->stage == STAGE_COMPUTE && c->info->uses_gmem;
         sp(&s, "  uint guard = 0u;\n  for (; guard < %uu; guard++) {\n", loop_guard());
@@ -3526,7 +3603,7 @@ static uint64_t cache_key(const uint8_t *blob, size_t max_size, int stage, const
         if ((((const uint64_t *)code)[i] & 0xfff0000000000000ull) == 0xe250000000000000ull) return 0;  // BRX
     // (the straight-line switch is in the key: on and off translations of one shader differ, and a GPU that changes
     // the default - AMD - or a player's LARECOMP_SHADER_FLAT must not load the other form)
-    uint64_t v[7] = {(uint64_t)stage, max_size, maxwell_gmem_base, maxwell_gmem_size, (uint64_t)maxwell_flat_on() | (uint64_t)loop_guard() << 8 | (uint64_t)maxwell_guard_word << 32 | (uint64_t)maxwell_cs_no_gfast << 40 | (uint64_t)maxwell_cs_uniform_pc << 41 | (uint64_t)maxwell_gmem_bda << 42, (uint64_t)quad_on() + 2 + 16 * (uint64_t)quad_deriv() + 64 * (uint64_t)!maxwell_output_layer + 128 * (uint64_t)quad_control_on() + 256 * (uint64_t)quad_lockstep(), stage == STAGE_COMPUTE ? maxwell_shared_bytes : 0};
+    uint64_t v[7] = {(uint64_t)stage, max_size, maxwell_gmem_base, maxwell_gmem_size, (uint64_t)maxwell_flat_on() | (uint64_t)loop_guard() << 8 | (uint64_t)maxwell_guard_word << 32 | (uint64_t)maxwell_cs_no_gfast << 40 | (uint64_t)maxwell_cs_uniform_pc << 41 | (uint64_t)maxwell_gmem_bda << 42 | (uint64_t)stack_pack_on() << 43, (uint64_t)quad_on() + 2 + 16 * (uint64_t)quad_deriv() + 64 * (uint64_t)!maxwell_output_layer + 128 * (uint64_t)quad_control_on() + 256 * (uint64_t)quad_lockstep(), stage == STAGE_COMPUTE ? maxwell_shared_bytes : 0};
     uint64_t h = fnv(fnv(fnv(0xcbf29ce484222325ull, cache_build, sizeof cache_build), v, sizeof v), key, sizeof *key);
     h = fnv(h, blob, (size_t)(code - blob) + end * 8);
     return h ? h : 1;

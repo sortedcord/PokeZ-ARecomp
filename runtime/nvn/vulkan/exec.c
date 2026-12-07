@@ -2604,6 +2604,10 @@ static void translate_globals_set(void) {
     if (on < 0) { const char *e = ENV("LARECOMP_VK_CS_BDA"); on = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x1002; }
     extern bool maxwell_gmem_lazy;
     maxwell_gmem_bda = on && !maxwell_gmem_lazy && maxwell_gmem_chunk_shift && g_gmem_va && g_gmem_guest == maxwell_gmem_base;
+    // (translate.c maxwell_stack_pack) the state machines' SSY / PBK stacks packed two entries a variable: Intel GPUs
+    // (the other drivers are unchanged; LARECOMP_SHADER_STACK_PACK=0/1 overrides on any)
+    extern bool maxwell_stack_pack;
+    maxwell_stack_pack = g_vk.props.vendorID == 0x8086;
 }
 // Translates both stages (false: failed, logged)
 static bool translate_program_now(Prog *p) {
