@@ -2414,6 +2414,7 @@ typedef struct {
     bool reuse;                 // set reuse (stage_set): some uniform buffers are dynamic, sets are kept while their contents repeat
     struct SetCache *scache[2]; // (render thread) stage_set's last set per set index
     struct PrepPipe *prep_wait; // (shader preparation, under prep_lock) its records' pipelines, queued once it is built
+    uint8_t rsc_spec;           // (render thread) its fragment shader has RSC_ON (rsc_identity_variant): 0 not known yet, 1 yes, 2 no
 } Prog;
 static void fullcap_draw(Prog *pr, CmdRec *r, bool indexed, uint32_t inst, int ndraw, bool gpu_params);  // (full capture)
 static void fullcap_before(void);  // (full capture: the targets just before a draw)
@@ -2618,6 +2619,9 @@ static void translate_globals_set(void) {
     // (translate.c maxwell_nan_ops) min / max / saturate as NMin / NMax / NClamp: Intel GPUs (LARECOMP_SHADER_NAN_OPS)
     extern bool maxwell_nan_ops;
     maxwell_nan_ops = g_vk.props.vendorID == 0x8086;
+    // (translate.c maxwell_rsc_spec) the render-scale helpers behind RSC_ON: Intel GPUs (LARECOMP_SHADER_RSC_SPEC)
+    extern bool maxwell_rsc_spec;
+    maxwell_rsc_spec = g_vk.props.vendorID == 0x8086;
 }
 // Translates both stages (false: failed, logged)
 static bool translate_program_now(Prog *p) {
@@ -3081,12 +3085,14 @@ typedef struct {
     uint32_t stride[17], divisor[17], used_streams;
     uint8_t blend[8][8];
     uint8_t blend_on, a2c, topo_class, poly_fill, depth_clamp;
+    uint8_t rsc_off;  // (rsc_identity_variant) the fragment shader's RSC_ON specialized false
     uint8_t restart;  // (no extended dynamic state 2 only: primitive restart, a strip topology)
     uint32_t write_mask[8];
     FixedState fx;    // (no extended dynamic state only: what draw_ sets as dynamic state otherwise)
 } PipeKey;
 
-typedef struct { PipeKey k; uint64_t hash; VkPipeline pipe; _Atomic int state; _Atomic int used; } Pipe;  // state: 0 building, 1 ready, 2 failed
+typedef struct { PipeKey k; uint64_t hash; VkPipeline pipe; _Atomic int state; _Atomic int used; void *rsc_off; } Pipe;  // state: 0 building, 1 ready, 2 failed
+// (rsc_off: render thread, rsc_identity_variant - this pipeline with RSC_ON false, a Pipe of its own, or NULL)
 // Pipelines by the time of their first draw / dispatch, for device.c vk_bad_code_suspects: an invalid instruction on the
 // GPU (#180, RTX 5060 Ti, 610.88 and 621.14: Houndoom's Snarl in battle, every time) names no shader, but the driver's
 // bad code runs from its first use, so the culprit is among the pipelines first used just before the fault
@@ -3301,6 +3307,12 @@ static void pipe_ci_fill(PipeCI *c, const PipeKey *k) {
         .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = k->prog->vs, .pName = "main"};
     c->stages[1] = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
         .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = k->a2c && k->prog->fs_late ? k->prog->fs_late : k->prog->fs, .pName = "main"};
+    if (k->rsc_off) {  // (rsc_identity_variant: RSC_ON, constant_id 30, false)
+        static const VkBool32 off = VK_FALSE;
+        static const VkSpecializationMapEntry me = {30, 0, sizeof(VkBool32)};
+        static const VkSpecializationInfo si = {1, &me, sizeof off, &off};
+        c->stages[1].pSpecializationInfo = &si;
+    }
     c->nstages = 2;
     if (k->prog->vi && k->prog->vi->layer_loc && k->topo_class == 2) {  // (layer_gs: triangles; points / lines stay in layer 0)
         VkShaderModule gs = layer_gs(k->prog->vi);
@@ -8177,6 +8189,39 @@ static void gtao_mark(NvnTexture *target);
 static bool gtao_is_lighting(Prog *pr);
 #define GTAO_LIGHTING 0xfe18220311c32b2eull
 
+// The render-scale helpers off (translate.c maxwell_rsc_spec: Intel): a draw whose fragment textures are all at the
+// game's scale - every one at 1x without Dynamic resolution, HD textures or scaled shadow maps - binds its pipeline's
+// twin with RSC_ON false, built in the background the first time; until it's ready (and for any draw with a scaled
+// texture, or one not uploaded yet) the pipeline itself. Its helpers are identities there, so the same results.
+// Lumiose's wild area on an Arc 130T: GPU frame -0.5 ms at 1080p. Shader preparation builds only the pipelines
+// themselves: no draw ever waits for a twin. LARECOMP_VK_RSC_VARIANT=0: never.
+static Pipe *rsc_identity_variant(Pipe *pp, Prog *pr) {
+    static int on = -1;
+    if (on < 0) { const char *e = ENV("LARECOMP_VK_RSC_VARIANT"); on = e ? atoi(e) != 0 : 1; }
+    if (!on || !pr->fi || pp->k.rsc_off) return pp;
+    if (!pr->rsc_spec) pr->rsc_spec = pr->fi->uses_rscale && pr->fi->msl && strstr(pr->fi->msl, "RSC_ON") ? 1 : 2;
+    if (pr->rsc_spec != 1) return pp;
+    for (int i = 0; i < pr->fi->ntex; i++) {
+        NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
+        if (!t) continue;  // (texture_info: the dummy texture, scale 1)
+        if (!t->backend) return pp;  // (not uploaded: its scale is decided then)
+        float sx, sy, fx, fy;
+        renderer_texture_scale(t, &sx, &sy);
+        renderer_texture_fraction(t, &fx, &fy);
+        if (sx != 1 || sy != 1 || fx != 1 || fy != 1) return pp;
+    }
+    Pipe *tw = pp->rsc_off;
+    if (!tw) {
+        tw = calloc(1, sizeof *tw);
+        tw->k = pp->k;
+        tw->k.rsc_off = 1;
+        tw->hash = pp->hash ^ 0x52534330ull;
+        pp->rsc_off = tw;
+        run_job(build_pipeline, tw, &tw->state);
+    }
+    return atomic_load(&tw->state) == 1 ? tw : pp;
+}
+
 // The draw's depth / stencil test and rasterizer state as Vulkan values (draw_ sets them as dynamic state, or they go
 // into the pipeline key: FixedState)
 static void fixed_state(FixedState *f, bool flip_x, bool flip_y, bool native, VkPrimitiveTopology topo) {
@@ -8583,6 +8628,7 @@ static void draw_(CmdRec *r, bool indexed) {
             pm->vl = vl;
         }
     }
+    pp = rsc_identity_variant(pp, pr);
     {   // a pipeline still building: the draw is skipped (as on Metal) - unless the recorder waits for it at the bind
         // (LARECOMP_VK_RECORDER_WAIT_PIPES=1, record.c: pipe_resolve), or it is about to be ready (wait_built: one in
         // the driver's cache, up to 4 ms); one that failed is always skipped

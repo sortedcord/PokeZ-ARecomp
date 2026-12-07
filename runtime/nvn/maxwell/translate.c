@@ -63,6 +63,14 @@ bool maxwell_stack_pack;
 // (translate_globals_set: Intel GPUs; others keep the isnan forms); part of the translation cache key.
 // LARECOMP_SHADER_NAN_OPS=0/1 overrides.
 bool maxwell_nan_ops;
+// (GLSL fragment shaders) the render-scale helpers (rsc / rscf / uvs: a texel fetch or sample from a texture drawn at
+// another scale than the game's) behind a specialization constant, RSC_ON (constant_id 30, true unless set): a draw
+// whose textures are all at the game's scale takes a pipeline with it false (exec.c rsc_identity_variant), where the
+// driver drops them. At 1x every sample and fetch otherwise pays a scale table read, compares and selects - Intel's
+// compiler can't see they're identities: 256 of Z-A's fragment shaders 21% fewer instructions without them (ANV),
+// the deferred lighting's 2530 -> 2305. Set by exec.c (translate_globals_set: Intel GPUs); part of the translation
+// cache key. LARECOMP_SHADER_RSC_SPEC=0/1 overrides.
+bool maxwell_rsc_spec;
 bool maxwell_quad_ops;  // (vk_exec_init: the device has quad subgroup operations in fragment shaders)
 int maxwell_gather_bias_default;  // (vk_exec_init: the sub-texel bits on AMD / Intel Windows; gather_bias)
 bool maxwell_quad_deriv_default;  // (vk_exec_init: AMD; quad_deriv)
@@ -2744,6 +2752,13 @@ static bool stack_pack_on(void) {
     return e >= 0 ? e : maxwell_stack_pack;
 }
 
+// the render-scale helpers behind RSC_ON (maxwell_rsc_spec)? LARECOMP_SHADER_RSC_SPEC=0/1, else the runtime's choice
+static bool rsc_spec_on(void) {
+    static int e = -2;
+    if (e == -2) { const char *v = getenv("LARECOMP_SHADER_RSC_SPEC"); e = v ? atoi(v) != 0 : -1; }
+    return e >= 0 ? e : maxwell_rsc_spec;
+}
+
 // min / max / saturate as NMin / NMax / NClamp (maxwell_nan_ops)? LARECOMP_SHADER_NAN_OPS=0/1, else the runtime's choice
 static bool nan_ops_on(void) {
     static int e = -2;
@@ -2842,10 +2857,29 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         static int force = -1;
         if (force < 0) force = getenv("LARECOMP_WARP_FORCE_EMU") && atoi(getenv("LARECOMP_WARP_FORCE_EMU"));
         const char *w = force ? strstr(pre, "gl_SubgroupSize == 32u") : NULL;
-        if (w) sp(&s, "%.*sfalse%s", (int)(w - pre), pre, w + strlen("gl_SubgroupSize == 32u"));
+        Str ps = {0};
+        if (w) sp(&ps, "%.*sfalse%s", (int)(w - pre), pre, w + strlen("gl_SubgroupSize == 32u"));
         else if (nan_ops_on() && (w = strstr(pre, glsl_nan_forms)))
-            sp(&s, "%.*s%s%s", (int)(w - pre), pre, glsl_nan_ops, w + strlen(glsl_nan_forms));
-        else sp(&s, "%s", pre);
+            sp(&ps, "%.*s%s%s", (int)(w - pre), pre, glsl_nan_ops, w + strlen(glsl_nan_forms));
+        else sp(&ps, "%s", pre);
+        // (maxwell_rsc_spec) each render-scale helper returns its input at once with RSC_ON false
+        if (stage == STAGE_FRAGMENT && rsc_spec_on() && ps.buf) {
+            static const char *const heads[3] = {"uvec2 rsc(uvec2 c, vec4 s) {", "vec2 uvs(vec2 uv, vec4 s) {",
+                                                 "uvec2 rscf(uvec2 c, vec4 s, vec4 r, vec2 p) {"};
+            static const char *const early[3] = {" if (!RSC_ON) return c;", " if (!RSC_ON) return uv;", " if (!RSC_ON) return c;"};
+            for (int i = 0; i < 3; i++) {
+                char *h = strstr(ps.buf, heads[i]);
+                if (!h) continue;
+                Str t = {0};
+                size_t at = (size_t)(h - ps.buf) + strlen(heads[i]);
+                sp(&t, "%.*s%s%s", (int)at, ps.buf, early[i], ps.buf + at);
+                free(ps.buf);
+                ps = t;
+            }
+            sp(&s, "layout(constant_id = 30) const bool RSC_ON = true;  // (exec.c rsc_identity_variant)\n");
+        }
+        sp(&s, "%s", ps.buf ? ps.buf : "");
+        free(ps.buf);
     }
     static int exact = -1;
     if (exact < 0) exact = getenv("LARECOMP_VK_EXACT_H2F") && atoi(getenv("LARECOMP_VK_EXACT_H2F")) != 0;
@@ -3636,7 +3670,7 @@ static uint64_t cache_key(const uint8_t *blob, size_t max_size, int stage, const
         if ((((const uint64_t *)code)[i] & 0xfff0000000000000ull) == 0xe250000000000000ull) return 0;  // BRX
     // (the straight-line switch is in the key: on and off translations of one shader differ, and a GPU that changes
     // the default - AMD - or a player's LARECOMP_SHADER_FLAT must not load the other form)
-    uint64_t v[7] = {(uint64_t)stage, max_size, maxwell_gmem_base, maxwell_gmem_size, (uint64_t)maxwell_flat_on() | (uint64_t)loop_guard() << 8 | (uint64_t)maxwell_guard_word << 32 | (uint64_t)maxwell_cs_no_gfast << 40 | (uint64_t)maxwell_cs_uniform_pc << 41 | (uint64_t)maxwell_gmem_bda << 42 | (uint64_t)stack_pack_on() << 43 | (uint64_t)nan_ops_on() << 44, (uint64_t)quad_on() + 2 + 16 * (uint64_t)quad_deriv() + 64 * (uint64_t)!maxwell_output_layer + 128 * (uint64_t)quad_control_on() + 256 * (uint64_t)quad_lockstep(), stage == STAGE_COMPUTE ? maxwell_shared_bytes : 0};
+    uint64_t v[7] = {(uint64_t)stage, max_size, maxwell_gmem_base, maxwell_gmem_size, (uint64_t)maxwell_flat_on() | (uint64_t)loop_guard() << 8 | (uint64_t)maxwell_guard_word << 32 | (uint64_t)maxwell_cs_no_gfast << 40 | (uint64_t)maxwell_cs_uniform_pc << 41 | (uint64_t)maxwell_gmem_bda << 42 | (uint64_t)stack_pack_on() << 43 | (uint64_t)nan_ops_on() << 44 | (uint64_t)(stage == STAGE_FRAGMENT && rsc_spec_on()) << 45, (uint64_t)quad_on() + 2 + 16 * (uint64_t)quad_deriv() + 64 * (uint64_t)!maxwell_output_layer + 128 * (uint64_t)quad_control_on() + 256 * (uint64_t)quad_lockstep(), stage == STAGE_COMPUTE ? maxwell_shared_bytes : 0};
     uint64_t h = fnv(fnv(fnv(0xcbf29ce484222325ull, cache_build, sizeof cache_build), v, sizeof v), key, sizeof *key);
     h = fnv(h, blob, (size_t)(code - blob) + end * 8);
     return h ? h : 1;
