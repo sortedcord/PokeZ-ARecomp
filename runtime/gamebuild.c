@@ -479,6 +479,13 @@ static const char *const HOT_GIANTS[] = {
     "f_70000064b0", "f_700001ee3c", "f_7000028b70", "f_7000035f20", "f_7000048720", "f_700009f010",
     "f_700012ee50", "f_70002182f0", "f_700021bb80", "f_7000435b10", "f_7000b11660", "f_7000da8320",
     "f_7000e74fb0", "f_7000f15740", "f_7001810840", "f_7001835870", "f_7001b51e18",
+    // Pokémon Z-A 2.0.2 (the Linux perf profile of a 70 s run through Lumiose's wild area: the giants with samples,
+    // 27 of 160; each builds at -O1 in under a minute; at -O0 they were ~5% of all CPU time there)
+    "f_7000019600", "f_700002c5b0", "f_7000058150", "f_700005c82c", "f_700007a290", "f_70000e86f0",
+    "f_70000e9e20", "f_700012ee60", "f_700016d7b0", "f_700017db40", "f_7000218300", "f_700021bb90",
+    "f_700024f010", "f_7000276438", "f_7000435d00", "f_7000b10990", "f_7000da79a0", "f_7000e24a30",
+    "f_7000e74990", "f_7000f13b30", "f_7000f15120", "f_7001194bc0", "f_7001810220", "f_7001835250",
+    "f_7001b517f8", "f_70028d7300", "f_700290572c",
 };
 
 static bool cold_giant(const char *src) {
