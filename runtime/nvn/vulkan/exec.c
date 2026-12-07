@@ -551,6 +551,7 @@ void vk_full_barrier(VkCommandBuffer cb) {
 }
 
 static void ring_retire(void);
+static uint64_t hmix(uint64_t h, const void *p, size_t n);
 void vc_flush(void);
 static void xm_copy_back(VkCommandBuffer cb);
 static void gmir_upload(void);              // (the guest window's copy in video memory, below)
@@ -2632,7 +2633,14 @@ static bool translate_program_now(Prog *p) {
             char path[96];
             snprintf(path, sizeof path, "build/glsl/%llx.%s", (unsigned long long)p->code[sg], sg ? "frag" : "vert");
             FILE *f = fopen(path, "wb");
-            if (f) { if (si && si->msl) fputs(si->msl, f); fclose(f); }
+            if (f) {
+                if (si && si->msl) fputs(si->msl, f);
+                // (the stage's hash, as gpuprof's "first fs" and LARECOMP_SKIP_FSHASH name it: shader preparation
+                // translates copies of the code, so the file name alone doesn't say which shader it is)
+                fprintf(f, "\n// stage hash %016llx\n",
+                        (unsigned long long)hmix(1469598103934665603ull, (const void *)(uintptr_t)(p->code[sg] + 0x30), 0x200));
+                fclose(f);
+            }
             strcat(path, ".asm");
             if ((f = fopen(path, "wb"))) {
                 maxwell_disassemble((const uint8_t *)(uintptr_t)p->code[sg], p->cmax[sg], sg ? STAGE_FRAGMENT : STAGE_VERTEX, f);
