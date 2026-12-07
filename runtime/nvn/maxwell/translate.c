@@ -55,6 +55,14 @@ bool maxwell_gmem_bda;
 // times at SIMD8 (ANV pipeline statistics), 25-409 packed; their GPU time 2.45 -> 1.45 ms a frame. Set by exec.c
 // (translate_globals_set: Intel GPUs); part of the translation cache key. LARECOMP_SHADER_STACK_PACK=0/1 overrides.
 bool maxwell_stack_pack;
+// (GLSL) min / max / saturate as SPIR-V's NMin / NMax / NClamp (GL_EXT_spirv_intrinsics): their NaN rules are Maxwell's
+// (FMNMX: the other operand; .SAT: 0), where the prelude's isnan() forms spell them out. Intel's compiler makes the N
+// forms its plain min / max (its own already return the other operand) but keeps every isnan() select: the deferred
+// lighting shader 2530 -> 2279 instructions, Lumiose's GPU frame ~0.4 ms shorter on an Arc 130T (an A/B of the whole
+// prelude's NaN forms; the results checked equal on every NaN / zero / infinity pairing there). Set by exec.c
+// (translate_globals_set: Intel GPUs; others keep the isnan forms); part of the translation cache key.
+// LARECOMP_SHADER_NAN_OPS=0/1 overrides.
+bool maxwell_nan_ops;
 bool maxwell_quad_ops;  // (vk_exec_init: the device has quad subgroup operations in fragment shaders)
 int maxwell_gather_bias_default;  // (vk_exec_init: the sub-texel bits on AMD / Intel Windows; gather_bias)
 bool maxwell_quad_deriv_default;  // (vk_exec_init: AMD; quad_deriv)
@@ -2390,6 +2398,21 @@ static void glsl_rewrite(Ctx *c, Str *o, const char *src) {
     }
 }
 
+// The prelude's NaN forms of saturate / fmin / fmax, and what replaces them with maxwell_nan_ops (nan_ops_on): the
+// same results through SPIR-V's NaN-defined GLSL.std.450 instructions (79 NMin, 80 NMax, 81 NClamp)
+static const char glsl_nan_forms[] =
+    "float saturate(float x) { return isnan(x) ? 0.0f : clamp(x, 0.0f, 1.0f); }\n"
+    "vec2 saturate(vec2 x) { return vec2(saturate(x.x), saturate(x.y)); }\n"
+    "float fmin(float a, float b) { return isnan(a) ? b : (isnan(b) ? a : min(a, b)); }\n"
+    "float fmax(float a, float b) { return isnan(a) ? b : (isnan(b) ? a : max(a, b)); }\n";
+static const char glsl_nan_ops[] =  // (GL_EXT_spirv_intrinsics: enabled after the #version line, glsl_finish)
+    "spirv_instruction(set = \"GLSL.std.450\", id = 79) float nmin_(float a, float b);\n"
+    "spirv_instruction(set = \"GLSL.std.450\", id = 80) float nmax_(float a, float b);\n"
+    "spirv_instruction(set = \"GLSL.std.450\", id = 81) float nclamp_(float x, float lo, float hi);\n"
+    "float saturate(float x) { return nclamp_(x, 0.0f, 1.0f); }\n"
+    "vec2 saturate(vec2 x) { return vec2(saturate(x.x), saturate(x.y)); }\n"
+    "float fmin(float a, float b) { return nmin_(a, b); }\n"
+    "float fmax(float a, float b) { return nmax_(a, b); }\n";
 static const char glsl_prelude[] =
     "#version 460\n"
     "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
@@ -2416,7 +2439,7 @@ static const char glsl_prelude[] =
     "int sx8(int v) { return bitfieldExtract(v, 0, 8); }\n"
     "int sx16(uint v) { return bitfieldExtract(int(v), 0, 16); }\n"
     "int sx16(int v) { return bitfieldExtract(v, 0, 16); }\n"
-    // MSL semantics: saturate(NaN) = 0, fmin/fmax return the non-NaN operand
+    // MSL semantics: saturate(NaN) = 0, fmin/fmax return the non-NaN operand (glsl_nan_forms: these three lines)
     "float saturate(float x) { return isnan(x) ? 0.0f : clamp(x, 0.0f, 1.0f); }\n"
     "vec2 saturate(vec2 x) { return vec2(saturate(x.x), saturate(x.y)); }\n"
     "float fmin(float a, float b) { return isnan(a) ? b : (isnan(b) ? a : min(a, b)); }\n"
@@ -2721,6 +2744,13 @@ static bool stack_pack_on(void) {
     return e >= 0 ? e : maxwell_stack_pack;
 }
 
+// min / max / saturate as NMin / NMax / NClamp (maxwell_nan_ops)? LARECOMP_SHADER_NAN_OPS=0/1, else the runtime's choice
+static bool nan_ops_on(void) {
+    static int e = -2;
+    if (e == -2) { const char *v = getenv("LARECOMP_SHADER_NAN_OPS"); e = v ? atoi(v) != 0 : -1; }
+    return e >= 0 ? e : maxwell_nan_ops;
+}
+
 // The state machine's body with packed stacks (maxwell_stack_pack): emit_insn's push and pop chains rewritten,
 // word k holding entries 2k (low half) and 2k + 1. false: a push of a target past 16 bits, or another use of the
 // stack variables - the body as it is then.
@@ -2800,6 +2830,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     int set = stage == STAGE_FRAGMENT ? 1 : 0;
     Str s = {0};
     sp(&s, "#version 460\n");  // (the prelude's first line; an extension directive has to follow it)
+    if (nan_ops_on()) sp(&s, "#extension GL_EXT_spirv_intrinsics : require\n");  // (glsl_nan_ops)
     if (c->full_quads) sp(&s, "#extension GL_EXT_shader_quad_control : require\n#extension GL_EXT_maximal_reconvergence : require\n");
     if (info->uses_gmem && maxwell_gmem_chunk_shift && (maxwell_gmem_lazy || cs_bda(c))) sp(&s, "#extension GL_EXT_buffer_reference : require\n");
     if (info->uses_gmem && cs_bda(c)) {  // (the base address and size in the driver constants: cb0 declared that far)
@@ -2812,6 +2843,8 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         if (force < 0) force = getenv("LARECOMP_WARP_FORCE_EMU") && atoi(getenv("LARECOMP_WARP_FORCE_EMU"));
         const char *w = force ? strstr(pre, "gl_SubgroupSize == 32u") : NULL;
         if (w) sp(&s, "%.*sfalse%s", (int)(w - pre), pre, w + strlen("gl_SubgroupSize == 32u"));
+        else if (nan_ops_on() && (w = strstr(pre, glsl_nan_forms)))
+            sp(&s, "%.*s%s%s", (int)(w - pre), pre, glsl_nan_ops, w + strlen(glsl_nan_forms));
         else sp(&s, "%s", pre);
     }
     static int exact = -1;
@@ -3603,7 +3636,7 @@ static uint64_t cache_key(const uint8_t *blob, size_t max_size, int stage, const
         if ((((const uint64_t *)code)[i] & 0xfff0000000000000ull) == 0xe250000000000000ull) return 0;  // BRX
     // (the straight-line switch is in the key: on and off translations of one shader differ, and a GPU that changes
     // the default - AMD - or a player's LARECOMP_SHADER_FLAT must not load the other form)
-    uint64_t v[7] = {(uint64_t)stage, max_size, maxwell_gmem_base, maxwell_gmem_size, (uint64_t)maxwell_flat_on() | (uint64_t)loop_guard() << 8 | (uint64_t)maxwell_guard_word << 32 | (uint64_t)maxwell_cs_no_gfast << 40 | (uint64_t)maxwell_cs_uniform_pc << 41 | (uint64_t)maxwell_gmem_bda << 42 | (uint64_t)stack_pack_on() << 43, (uint64_t)quad_on() + 2 + 16 * (uint64_t)quad_deriv() + 64 * (uint64_t)!maxwell_output_layer + 128 * (uint64_t)quad_control_on() + 256 * (uint64_t)quad_lockstep(), stage == STAGE_COMPUTE ? maxwell_shared_bytes : 0};
+    uint64_t v[7] = {(uint64_t)stage, max_size, maxwell_gmem_base, maxwell_gmem_size, (uint64_t)maxwell_flat_on() | (uint64_t)loop_guard() << 8 | (uint64_t)maxwell_guard_word << 32 | (uint64_t)maxwell_cs_no_gfast << 40 | (uint64_t)maxwell_cs_uniform_pc << 41 | (uint64_t)maxwell_gmem_bda << 42 | (uint64_t)stack_pack_on() << 43 | (uint64_t)nan_ops_on() << 44, (uint64_t)quad_on() + 2 + 16 * (uint64_t)quad_deriv() + 64 * (uint64_t)!maxwell_output_layer + 128 * (uint64_t)quad_control_on() + 256 * (uint64_t)quad_lockstep(), stage == STAGE_COMPUTE ? maxwell_shared_bytes : 0};
     uint64_t h = fnv(fnv(fnv(0xcbf29ce484222325ull, cache_build, sizeof cache_build), v, sizeof v), key, sizeof *key);
     h = fnv(h, blob, (size_t)(code - blob) + end * 8);
     return h ? h : 1;

@@ -2615,6 +2615,9 @@ static void translate_globals_set(void) {
     // (the other drivers are unchanged; LARECOMP_SHADER_STACK_PACK=0/1 overrides on any)
     extern bool maxwell_stack_pack;
     maxwell_stack_pack = g_vk.props.vendorID == 0x8086;
+    // (translate.c maxwell_nan_ops) min / max / saturate as NMin / NMax / NClamp: Intel GPUs (LARECOMP_SHADER_NAN_OPS)
+    extern bool maxwell_nan_ops;
+    maxwell_nan_ops = g_vk.props.vendorID == 0x8086;
 }
 // Translates both stages (false: failed, logged)
 static bool translate_program_now(Prog *p) {
