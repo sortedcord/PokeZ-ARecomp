@@ -6198,10 +6198,14 @@ static void xm_copy_back(VkCommandBuffer cb) {
 // (which read no slot address at all) each copied ~6 MB both ways (~0.9 ms of GPU each, 2.5 ms a frame). Addresses
 // outside the copied ranges read and write the heap, as they always could. LARECOMP_GFAST_ALL=1: every bound slot.
 static uint32_t gfast_mask = 0xFFFF;
-static void gfast_prepare(VkCommandBuffer cb) {
+// (on an integrated GPU the heap import is not across PCIe: the copy and the table search only cost, 234 -> 97 ms on a Steam Deck)
+static bool gfast_on(void) {
     static int on = -1;
-    // (on an integrated GPU the heap import is not across PCIe: the copy and the table search only cost, 234 -> 97 ms on a Steam Deck)
     if (on < 0) { const char *e = ENV("LARECOMP_VK_GMEM_FAST"); on = e ? atoi(e) != 0 : g_vk.props.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; }
+    return on;
+}
+static void gfast_prepare(VkCommandBuffer cb) {
+    bool on = gfast_on();
     memset(gmap_tab, 0, sizeof gmap_tab);
     gfast_n = 0;
     if (!gc_lazy) gmem_info();  // (the heap import, made on first use)
@@ -7121,7 +7125,15 @@ static bool translate_compute(CsProg *cp, const uint8_t *code, size_t max, uint6
     maxwell_shared_bytes = cp->shared ? cp->shared : smax < 0xC000 ? smax : 0xC000;
     extern bool maxwell_cs_no_gfast;
     extern bool maxwell_cs_uniform_pc;
-    maxwell_cs_no_gfast = cp->variant & 1;  // (the compute sweep: heap only)
+    // Heap only (the compute sweep's variant 1) on Intel GPUs where the copy is off - integrated ones, or
+    // LARECOMP_VK_GMEM_FAST=0: the table stays empty there (gfast_prepare), but each load still ran the search, a loop
+    // on a uniform, inlined at every access - on an Arc 130T the largest of the game's cached compute programs went 9395
+    // -> 3631 instructions, 905 -> 336 sends (ANV pipeline statistics), Lumiose's three crowd dispatches 6.4 -> 2.6 ms a
+    // frame; the same results. (AMD APUs would take the same form; untested there, so
+    // LARECOMP_VK_CS_HEAP_ONLY=1 for any GPU without the copy, =0 off)
+    static int heap_only = -1;
+    if (heap_only < 0) { const char *e = ENV("LARECOMP_VK_CS_HEAP_ONLY"); heap_only = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x8086; }
+    maxwell_cs_no_gfast = (cp->variant & 1) || (heap_only && !gfast_on());  // (the compute sweep: heap only)
     maxwell_cs_uniform_pc = (cp->variant & 2) != 0;  // (... and one pc a turn)
     cp->si = maxwell_translate(code, max, STAGE_COMPUTE, &k);
     maxwell_cs_no_gfast = maxwell_cs_uniform_pc = false;
