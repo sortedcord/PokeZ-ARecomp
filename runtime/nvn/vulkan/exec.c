@@ -1934,9 +1934,11 @@ static void water_apply_pending(void);
 static void gtao_forget(NvnTexture *t);  // (vk_exec_texture_destroyed: the AO and water passes' saved targets)
 static void planar_replay_pending(void);
 static void planar_light_pending(void);
+static bool pass_ds_written, pass_ds_inplace, draw_ds_inplace;  // (depth_inplace_on: this pass has written depth / stencil, sampled its depth in place; this draw samples it)
 static void begin_pass(void) {
     if (in_pass && !st.rt_dirty) return;
     vk_end_pass();
+    pass_ds_written = pass_ds_inplace = false;
     planar_replay_pending();  // (the G-buffer pass just ended: its draws again, mirrored - before a submission can come)
     planar_light_pending();   // (the lighting pass just ended: its draw again, on them)
     gtao_apply_pending();  // (the lighting pass just ended: its image times the ambient occlusion)
@@ -2346,7 +2348,9 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
 
 static void clear(int index, int kind, const void *color, uint32_t mask, bool depth, float dval, bool stencil, uint32_t sval,
                   uint32_t smask) {
+    if ((depth || stencil) && pass_ds_inplace && in_pass) { vk_end_pass(); st.rt_dirty = true; }  // (depth_inplace_on)
     begin_pass();
+    if (depth || stencil) pass_ds_written = true;
     VkCommandBuffer cb = vk_cmd();
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     VkRect2D rect = scissor_rect();
@@ -3950,8 +3954,25 @@ static void alias_draw_check(void) {
     if (writes || is_dst) alias_before_write(d, 0, writes ? "depth write" : "dst bound");
 }
 
+// The draw writes the depth or stencil attachment
+static bool draw_writes_ds(void) {
+    return st.rt.depth && ((st.ds[0] && st.ds[1]) || (st.ds[3] && ((st.stencil_mask[0] | st.stencil_mask[1]) & 0xFF)));
+}
+
+// The depth target sampled by a draw that doesn't write it, in a pass that hasn't (Intel; LARECOMP_VK_DEPTH_INPLACE=0/1):
+// read in place, no snapshot - Vulkan allows a depth / stencil attachment that isn't written to be sampled. Pokémon
+// Z-A's decal pass reads the scene depth it is bound with (depth test, no writes), and its half-size pass at 960x540
+// its own: two depth + stencil copies a frame, 0.45 ms of an Arc 130T's ~14.5. A later draw of the pass that writes
+// depth or stencil ends the pass first (draw_: pass_ds_inplace), so no read races with a write in one pass.
+static bool depth_inplace_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = ENV("LARECOMP_VK_DEPTH_INPLACE"); on = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x8086; }
+    return on;
+}
+
 static void resolve_feedback(Prog *pr) {
     nfeedback = 0;
+    draw_ds_inplace = false;
     static int off = -1;
     if (off < 0) off = ENV("LARECOMP_NO_FEEDBACK") != NULL;
     if (off) return;
@@ -3967,6 +3988,11 @@ static void resolve_feedback(Prog *pr) {
             // occlusion culling, which reads it, dropped visible objects: tables, statues, trees and stalls vanishing
             // and coming back with the camera.
             if (t == st.rt.depth && st.rt.has_dview && (st.rt.dview.setmask & 1) && st.rt.dview.base_level) continue;
+            if (t == st.rt.depth && depth_inplace_on() && !draw_writes_ds() && (!in_pass || st.rt_dirty || !pass_ds_written)) {
+                if (ct_on()) LOG("[ct] depth %p sampled in place\n", (void *)t);
+                draw_ds_inplace = true;  // (draw_ marks the pass once it has begun)
+                continue;
+            }
             {
                 bool mip = false;
                 for (int k = 0; k < st.rt.ncolor; k++)
@@ -8524,6 +8550,10 @@ static void draw_(CmdRec *r, bool indexed) {
     if (g_debug_frame) debug_draw(pr, r, indexed);
     if (ct_on()) ct_draw(pr, "draw");
     alias_draw_check();
+    if (pass_ds_inplace && in_pass && !st.rt_dirty && draw_writes_ds()) {  // (depth_inplace: no write after an in-place read)
+        vk_end_pass();
+        st.rt_dirty = true;
+    }
     resolve_feedback(pr);
     snap_reason = "draw-depthwrite";
     if (st.rt.depth && st.ds[0] && st.ds[1]) snapshots_invalidate(st.rt.depth);
@@ -8534,6 +8564,8 @@ static void draw_(CmdRec *r, bool indexed) {
     if (lighting) gtao_before_lighting(pr);  // (GTAO from the scene depth, before the lighting reads the G-buffer)
     if (water_is_surface(pr)) water_before();  // (the depth and the lit image before the water: water_apply)
     begin_pass();
+    if (draw_ds_inplace) pass_ds_inplace = true;  // (depth_inplace_on)
+    if (draw_writes_ds()) pass_ds_written = true;
     if (lighting) gtao_mark(st.rt.ncolor ? st.rt.color[0] : NULL);
     VkCommandBuffer cb = vk_cmd();
 
