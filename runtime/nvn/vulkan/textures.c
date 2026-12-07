@@ -1443,7 +1443,21 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     if (b->uploaded && b->checked_frame == frame) return;
     // (a prefetched one: checked at its first use after that frame, not 1 frame in 8 - the game may have written its
     // data after registering it - and a change found then doesn't make it dynamic)
-    if (b->uploaded && !b->dynamic && !b->prefetched && ((frame + ((uintptr_t)b >> 6)) & 7)) return;
+    // (Intel GPUs: 1 frame in 32. Without page write tracking - off over the userptr heap import, exec.c
+    // heap_tracking_reason - each check of a texture past 64 KB reads 4096 strided places of it, nearly all cache
+    // misses: Lumiose's ~47 checks a frame were 16% of an Arc 130T's render thread, 1 in 32 took its translation
+    // 9.9 -> 8.95 ms a frame. A rewrite of a texture the game doesn't register again is seen up to half a second later;
+    // the ones it does register are checked at their next use whatever the rate, dynamic ones every frame.
+    // LARECOMP_TEX_RECHECK_EVERY=<1-64, a power of 2> overrides.)
+    static uint64_t every_mask = ~0ull;
+    if (every_mask == ~0ull) {
+        const char *e = ENV("LARECOMP_TEX_RECHECK_EVERY");
+        long v = e ? atol(e) : g_vk.props.vendorID == 0x8086 ? 32 : 8;
+        long p2 = 1;
+        while (p2 * 2 <= v && p2 < 64) p2 *= 2;
+        every_mask = (uint64_t)p2 - 1;
+    }
+    if (b->uploaded && !b->dynamic && !b->prefetched && ((frame + ((uintptr_t)b >> 6)) & every_mask)) return;
     const FormatInfo *fi = t->layout.fmt;
     if (!fi || !fi->bpb) return;
     VkFmt mf = fmt_of(t->format);
