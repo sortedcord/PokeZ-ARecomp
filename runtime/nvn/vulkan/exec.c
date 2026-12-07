@@ -7063,14 +7063,17 @@ typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3], sha
 // do get the 32 lanes. (Lumiose's three crowd programs do - warp-aggregated atomics: ballot, the leader's atomicAdd,
 // a shuffle from it - and keep them: 35-49k instructions and 2600-3500 spills at SIMD32. The Vulkan 1.2 device asks
 // for no size: the driver runs them at SIMD8, which that pattern is correct at.) LARECOMP_VK_CS_SUBGROUP=1: every
-// program (as on the other GPUs), =warp: only those on any GPU.
+// program (as on the other GPUs), =warp: only those on any GPU. (Since shaders.c vk_cs_spirv15 - Intel's compute
+// shaders as SPIR-V 1.5 on the 1.3 device - none asks a size there either: the driver's SIMD8, as on the 1.2 device.)
 static int cs_subgroup_mode = -1;  // (0 driver's choice, 1 every program, 2 the programs with warp operations)
 static bool cs_subgroup32(void) {
     static int ok = -1;
     if (ok < 0) {
         const char *e = ENV("LARECOMP_VK_CS_SUBGROUP");
         ok = 0;
-        cs_subgroup_mode = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "1") ? 1 : e && !strcmp(e, "warp") ? 2 : g_vk.props.vendorID == 0x8086 ? 2 : 1;
+        extern bool vk_cs_spirv15(void);  // (shaders.c: Intel's compute shaders as SPIR-V 1.5 - no size asked, as on the 1.2 device)
+        cs_subgroup_mode = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "1") ? 1 : e && !strcmp(e, "warp") ? 2
+                         : g_vk.props.vendorID == 0x8086 ? (vk_cs_spirv15() ? 0 : 2) : 1;
         if (g_vkc.api >= VK_API_VERSION_1_3 && cs_subgroup_mode) {
             VkPhysicalDeviceSubgroupSizeControlProperties sgp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
             VkPhysicalDeviceProperties2 pp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sgp};

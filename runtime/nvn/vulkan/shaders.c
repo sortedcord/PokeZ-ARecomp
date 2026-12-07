@@ -118,9 +118,22 @@ static uint32_t *no_contraction(uint32_t *spv, size_t *nwords) {
 // driver optimises anyway. LARECOMP_VK_OPT=1 turns it back on (experiments).
 // (exec.c's compute sweep, #315) this thread's next compiles with the SPIR-V optimizer (LARECOMP_VK_OPT for all)
 __thread int vk_spirv_opt_perf;
+// Compute shaders as SPIR-V 1.5 on a Vulkan 1.3 device (Intel; LARECOMP_VK_CS_SPIRV15=0/1). A SPIR-V 1.6 module's
+// subgroup size may vary (Vulkan 1.3), and with that ANV compiles the game's compute programs at SIMD32. A translated
+// program keeps ~90 values live, so they spill heavily there. Lumiose's crowd program: 35,309 instructions and 2,623
+// spills at SIMD32, against 6,073 and 218 from the same GLSL as SPIR-V 1.5, which ANV compiles at SIMD8 as on the
+// Vulkan 1.2 device. The crowd compute took 13.6 ms a frame on the 1.3 device against 1.5 ms on the 1.2 one (exec.c
+// cs_subgroup32 then asks no size either, as there).
+bool vk_cs_spirv15(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = ENV("LARECOMP_VK_CS_SPIRV15"); on = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x8086; }
+    return on && g_vkc.api >= VK_API_VERSION_1_3;
+}
 uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords) {
     uint64_t h = src_hash(src, stage);
     if (vk_spirv_opt_perf) h = (h ^ 0x9E3779B97F4A7C15ull) * 0x100000001B3ull;  // (its own cache entry)
+    bool spv15 = stage == STAGE_COMPUTE && vk_cs_spirv15();
+    if (spv15) h = (h ^ 0x5350563135ull) * 0x100000001B3ull;  // (SPIR-V 1.5: its own cache entry too)
     static int nocache = -1;
     if (nocache < 0) nocache = ENV("LARECOMP_VK_NO_SPIRV_CACHE") != NULL;
     uint32_t *out = nocache ? NULL : cache_load(h, nwords);
@@ -129,7 +142,7 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
     if (!comp) comp = shaderc_compiler_initialize();
     shaderc_compile_options_t o = shaderc_compile_options_initialize();
     shaderc_compile_options_set_target_env(o, shaderc_target_env_vulkan,  // (SPIR-V 1.6 / 1.5: compat.c)
-                                           g_vkc.api >= VK_API_VERSION_1_3 ? shaderc_env_version_vulkan_1_3 : shaderc_env_version_vulkan_1_2);
+                                           g_vkc.api >= VK_API_VERSION_1_3 && !spv15 ? shaderc_env_version_vulkan_1_3 : shaderc_env_version_vulkan_1_2);
     shaderc_compile_options_set_optimization_level(o, ENV("LARECOMP_VK_OPT") || vk_spirv_opt_perf ? shaderc_optimization_level_performance
                                                                                   : shaderc_optimization_level_zero);
     shaderc_compilation_result_t r = shaderc_compile_into_spv(comp, src, strlen(src), kind_of(stage), name, "main", o);
