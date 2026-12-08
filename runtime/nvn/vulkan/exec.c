@@ -1765,21 +1765,32 @@ void pw_check(const char *when) {
 }
 // Vertex state history (stretched-geometry hunt): the last vertex layout / buffer binds, logged when a draw's vertex
 // shader reads attributes the bound layout doesn't have ("[vtxstate]", LARECOMP_VTXSTATE_LOG=0 turns it off).
+// The history holds the records themselves (decoded when logged - they stay in place while their list is translated:
+// the game reuses command memory only once its fences have signalled); copying ~4 of them a draw cost Pokémon Z-A
+// ~0.17 ms of the render thread a frame. Not kept at all once the check is off or done logging.
 typedef struct { uint32_t op, n; uint64_t a, b; uint32_t w[4]; int depth; } VsHist;
-static VsHist vs_hist[32];
+static struct { const CmdRec *r; int depth; } vs_hist[32];
 static unsigned vs_hist_n;
-static void vs_hist_add(CmdRec *r, int depth) {
-    VsHist *h = &vs_hist[vs_hist_n++ & 31];
-    memset(h, 0, sizeof *h);
-    h->op = r->op; h->n = (uint32_t)r->x[0]; h->a = r->x[1]; h->depth = depth;
-    if (r->op == CMD_BIND_VERTEX_BUFFERS) h->b = *(const uint64_t *)r->extra, h->n = (uint32_t)r->x[1], h->a = r->x[0];
-    else if (r->op == CMD_BIND_PROGRAM) h->b = r->x[0] ? ((NvnProgram *)(uintptr_t)r->x[0])->stages[0].code_addr : 0;
-    else memcpy(h->w, r->extra, (r->x[0] < 4 ? r->x[0] : 4) * (r->op == CMD_BIND_VERTEX_ATTRIB ? 4 : 8) > 16 ? 16 : (r->x[0] < 4 ? r->x[0] : 4) * (r->op == CMD_BIND_VERTEX_ATTRIB ? 4 : 8));
+static bool vs_hist_done;  // (vs_hist_check: off, or at its logging limit)
+static inline void vs_hist_add(CmdRec *r, int depth) {
+    if (vs_hist_done) return;
+    unsigned k = vs_hist_n++ & 31;
+    vs_hist[k].r = r, vs_hist[k].depth = depth;
+}
+static VsHist vs_hist_get(unsigned k) {
+    const CmdRec *r = vs_hist[k & 31].r;
+    VsHist h;
+    memset(&h, 0, sizeof h);
+    h.op = r->op; h.n = (uint32_t)r->x[0]; h.a = r->x[1]; h.depth = vs_hist[k & 31].depth;
+    if (r->op == CMD_BIND_VERTEX_BUFFERS) h.b = *(const uint64_t *)r->extra, h.n = (uint32_t)r->x[1], h.a = r->x[0];
+    else if (r->op == CMD_BIND_PROGRAM) h.b = r->x[0] ? ((NvnProgram *)(uintptr_t)r->x[0])->stages[0].code_addr : 0;
+    else memcpy(h.w, r->extra, (r->x[0] < 4 ? r->x[0] : 4) * (r->op == CMD_BIND_VERTEX_ATTRIB ? 4 : 8) > 16 ? 16 : (r->x[0] < 4 ? r->x[0] : 4) * (r->op == CMD_BIND_VERTEX_ATTRIB ? 4 : 8));
+    return h;
 }
 static void vs_hist_check(uint32_t attr_mask, uint64_t vs) {
     static int on = -1, nlog;
     if (on < 0) on = !ENV("LARECOMP_VTXSTATE_LOG") || atoi(ENV("LARECOMP_VTXSTATE_LOG")) != 0;
-    if (!on || nlog >= 200) return;
+    if (!on || nlog >= 200) { vs_hist_done = !ENV("LARECOMP_VTXCHECK"); return; }  // (draw_'s [vtxcheck] logs it too)
     uint32_t have = st.nattrib >= 32 ? ~0u : (1u << st.nattrib) - 1;  // (attributes past the bound count; format 0 within it is the game's own choice)
     if (!(attr_mask & ~have)) return;
     static uint64_t seen[64];
@@ -1790,7 +1801,7 @@ static void vs_hist_check(uint32_t attr_mask, uint64_t vs) {
         (unsigned long long)vs, attr_mask, st.nattrib, have, st.nattrib ? st.attrib[0] : 0, st.nstream ? st.stream[0][0] : 0,
         (unsigned long long)st.vbuf[0].addr, (unsigned long long)st.vbuf[0].size);
     for (unsigned k = vs_hist_n > 32 ? vs_hist_n - 32 : 0; k < vs_hist_n; k++) {
-        VsHist *h = &vs_hist[k & 31];
+        VsHist hh = vs_hist_get(k), *h = &hh;
         LOG("[vtxstate]   %s n %u %llx %llx | %08x %08x %08x %08x (list depth %d)\n",
             h->op == CMD_BIND_VERTEX_ATTRIB ? "attrib" : h->op == CMD_BIND_VERTEX_STREAM ? "stream" : h->op == CMD_BIND_VERTEX_BUFFERS ? "vbufs " : h->op == CMD_CALL ? "call  " : "prog  ",
             h->n, (unsigned long long)h->a, (unsigned long long)h->b, h->w[0], h->w[1], h->w[2], h->w[3], h->depth);
@@ -7953,6 +7964,15 @@ static uint32_t stencil_slots(int stage, uint32_t *sint) {
     if (!st.tpool) return 0;
     static int nomemo = -1;
     if (nomemo < 0) nomemo = ENV("LARECOMP_VK_NO_SLOT_MEMO") != NULL;
+    // (the stage's last answer while its 32 bindings are the same ones, in the same list: the per-slot memo below
+    // still walked all 32 of them, ~0.5 ms of Pokémon Z-A's render thread a frame; most draws bind what the draw before
+    // them bound. LARECOMP_VK_NO_SLOT_MEMO=1: neither memo)
+    static struct { const NvnDescPool *pool; uint32_t gen, m, sint; uint64_t tex[32]; } last[6];
+    __typeof__(last[0]) *l = stage >= 0 && stage < 6 ? &last[stage] : NULL;
+    if (l && !nomemo && l->pool == st.tpool && l->gen == exec_gen && !memcmp(l->tex, st.tex[stage], sizeof l->tex)) {
+        *sint = l->sint;
+        return l->m;
+    }
     static struct { const NvnDescPool *pool; uint32_t tic, gen; int kind; } memo[4096];
     for (int s = 0; s < 32; s++) {
         uint64_t h = st.tex[stage][s];
@@ -7969,6 +7989,7 @@ static uint32_t stencil_slots(int stage, uint32_t *sint) {
         if (k == 1) m |= 1u << s;
         if (k == 2) *sint |= 1u << s;
     }
+    if (l) l->pool = st.tpool, l->gen = exec_gen, l->m = m, l->sint = *sint, memcpy(l->tex, st.tex[stage], sizeof l->tex);
     return m;
 }
 
@@ -8481,7 +8502,7 @@ static void draw_(CmdRec *r, bool indexed) {
                             (unsigned long long)st.program->stages[0].code_addr, i, s, (unsigned long long)stride, off, (long long)verts,
                             (unsigned long long)st.vbuf[s].addr, (unsigned long long)st.vbuf[s].size, (double)st.vbuf[s].size / (double)verts);
                         for (unsigned k = vs_hist_n > 24 ? vs_hist_n - 24 : 0; k < vs_hist_n; k++) {
-                            VsHist *h = &vs_hist[k & 31];
+                            VsHist hh = vs_hist_get(k), *h = &hh;
                             LOG("[vtxcheck]   %s n %u %llx %llx | %08x %08x %08x %08x (list depth %d)\n",
                                 h->op == CMD_BIND_VERTEX_ATTRIB ? "attrib" : h->op == CMD_BIND_VERTEX_STREAM ? "stream" : h->op == CMD_BIND_VERTEX_BUFFERS ? "vbufs " : h->op == CMD_CALL ? "call  " : "prog  ",
                                 h->n, (unsigned long long)h->a, (unsigned long long)h->b, h->w[0], h->w[1], h->w[2], h->w[3], h->depth);
@@ -8523,11 +8544,22 @@ static void draw_(CmdRec *r, bool indexed) {
     snap_apply(0, pr->vi->ssbo_read);  // (overlap) the storage slots the shaders read: a copy where the CPU rewrites the range
     snap_apply(1, pr->fi->ssbo_read);
     {   // fragment-shader hash: interior backdrop detection (widescreen), skip lists, item twinkle (renderer.m)
+        // (per code address, as the single last one was: a draw changes fragment shader most of the time, and the
+        // 512-byte byte-wise hash then cost Pokémon Z-A ~0.35 ms of the render thread a frame. LARECOMP_FSHASH_MEMO=0:
+        // the last one only, as before)
+        static struct { uint64_t fs, hash; } fsm[1024];
+        static int fsm_on = -1;
+        if (fsm_on < 0) fsm_on = !ENV("LARECOMP_FSHASH_MEMO") || atoi(ENV("LARECOMP_FSHASH_MEMO")) != 0;
         static uint64_t last_fs, last_hash;
         uint64_t fs = st.program->stages[1].code_addr;
         if (fs != last_fs) {
             last_fs = fs;
-            last_hash = fs ? hmix(1469598103934665603ull, (const void *)(uintptr_t)(fs + 0x30), 0x200) : 0;
+            uint32_t k = (uint32_t)((fs >> 4) ^ (fs >> 14)) & 1023;
+            if (fs && fsm_on && fsm[k].fs == fs) last_hash = fsm[k].hash;
+            else {
+                last_hash = fs ? hmix(1469598103934665603ull, (const void *)(uintptr_t)(fs + 0x30), 0x200) : 0;
+                if (fs) fsm[k].fs = fs, fsm[k].hash = last_hash;
+            }
         }
         static uint64_t skip[16];
         static int nskip = -1;
@@ -9578,10 +9610,24 @@ static bool ib_overrun(CmdRec *r, const uint32_t *p, uint64_t pa) {
         stat_skipped_here();
         return true;
     }
-    const uint8_t *ip = (const uint8_t *)(uintptr_t)(ib + first * isz);
-    for (uint64_t i = 0; i < count; i++) {
-        uint32_t v = isz == 1 ? ip[i] : isz == 2 ? ((const uint16_t *)ip)[i] : ((const uint32_t *)ip)[i];
-        if (v != (restart & (isz == 1 ? 0xFFu : isz == 2 ? 0xFFFFu : 0xFFFFFFFFu)) && v > mx) mx = v;
+    // (the largest index of a range, once per submission - guest memory doesn't change within one, the shared
+    // uniform copies rely on the same: shadow cascades and the passes after them draw the same meshes again, and the
+    // scans cost Pokémon Z-A ~0.2 ms of the render thread a frame. LARECOMP_IB_SCAN_MEMO=0: every draw scans)
+    static int memo_on = -1;
+    if (memo_on < 0) memo_on = !ENV("LARECOMP_IB_SCAN_MEMO") || atoi(ENV("LARECOMP_IB_SCAN_MEMO")) != 0;
+    static struct { uint64_t a, seq; uint32_t count, key, mx; } im[1024];
+    uint64_t ia = ib + first * isz, iseq = vk_pending_seq() + (gcopy_gen << 40);
+    uint32_t ikey = isz | (restart << 3);
+    uint64_t hh = (ia * 0x9E3779B97F4A7C15ull) ^ count;
+    __typeof__(im[0]) *e = &im[(hh ^ (hh >> 29)) & 1023];
+    if (memo_on && e->a == ia && e->seq == iseq && e->count == (uint32_t)count && e->key == ikey) mx = e->mx;
+    else {
+        const uint8_t *ip = (const uint8_t *)(uintptr_t)ia;
+        for (uint64_t i = 0; i < count; i++) {
+            uint32_t v = isz == 1 ? ip[i] : isz == 2 ? ((const uint16_t *)ip)[i] : ((const uint32_t *)ip)[i];
+            if (v != (restart & (isz == 1 ? 0xFFu : isz == 2 ? 0xFFFFu : 0xFFFFFFFFu)) && v > mx) mx = v;
+        }
+        e->a = ia, e->seq = iseq, e->count = (uint32_t)count, e->key = ikey, e->mx = mx;
     }
     int64_t last = (int64_t)mx + (int32_t)p[3];
     uint64_t stride = st.stream[s][0];

@@ -246,6 +246,10 @@ typedef struct TexBackend {
     // (g_vk.lean_usage) the only formats views of this image may have: nview_fmt 0 = any compatible one
     VkFormat view_fmt[2];
     uint8_t nview_fmt;
+    // (textures.c vk_image_view) its last view, valid while vk_view_gen is lv_gen
+    uint64_t lv_k1, lv_k2;
+    VkImageView lv_view;
+    uint32_t lv_gen;
 } TexBackend;
 
 static inline bool vk_format_is_srgb(VkFormat f) {

@@ -1744,11 +1744,20 @@ VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uin
     fmt = vk_view_format(b, fmt);  // (g_vk.lean_usage: only the listed formats)
     uint64_t k1 = (uint64_t)type | (uint64_t)fmt << 8 | (uint64_t)lv0 << 40 | (uint64_t)nlv << 48 | (uint64_t)aspect << 56;
     uint64_t k2 = (uint64_t)ly0 | (uint64_t)nly << 16 | (uint64_t)sw.r << 32 | (uint64_t)sw.g << 40 | (uint64_t)sw.b << 48 | (uint64_t)sw.a << 56;
+    // (the texture's last view first: most draws ask a texture for the view they asked before, and the table below is
+    // 640 KB - a cache miss or more a lookup, ~0.2 ms of Pokémon Z-A's render thread a frame. Any destruction or
+    // eviction of a view bumps vk_view_gen, which drops them all. LARECOMP_VK_VIEW_MEMO=0: the table only)
+    static int lv_on = -1;
+    if (lv_on < 0) lv_on = !getenv("LARECOMP_VK_VIEW_MEMO") || atoi(getenv("LARECOMP_VK_VIEW_MEMO")) != 0;
+    if (lv_on && b->lv_view && b->lv_gen == vk_view_gen && b->lv_k1 == k1 && b->lv_k2 == k2) return b->lv_view;
     uint64_t h = ((uint64_t)(uintptr_t)b * 0x9E3779B97F4A7C15ull) ^ (k1 * 0xC2B2AE3D27D4EB4Full) ^ (k2 * 0x165667B19E3779F9ull);
     uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (VIEW_TAB - 1);
     for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & (VIEW_TAB - 1)) {
         ViewEnt *e = &view_tab[slot];
-        if (e->b == b && e->k1 == k1 && e->k2 == k2) return e->view;
+        if (e->b == b && e->k1 == k1 && e->k2 == k2) {
+            b->lv_k1 = k1, b->lv_k2 = k2, b->lv_view = e->view, b->lv_gen = vk_view_gen;
+            return e->view;
+        }
         if (!e->b) break;
     }
     extern uint64_t prof_views_created;
@@ -1764,6 +1773,7 @@ VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uin
     ViewEnt *e = &view_tab[slot];
     if (e->b) { defer((Dead){.view = e->view}); vk_view_gen++; }  // evict (16 probes taken)
     *e = (ViewEnt){b, k1, k2, v};
+    b->lv_k1 = k1, b->lv_k2 = k2, b->lv_view = v, b->lv_gen = vk_view_gen;
     return v;
 }
 
