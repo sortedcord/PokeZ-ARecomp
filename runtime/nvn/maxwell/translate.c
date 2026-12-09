@@ -2592,6 +2592,98 @@ static bool flat_fail(const char *why) {
     return false;
 }
 
+// (glsl_flatten) the stacks along a path. pbkd: the SSY depth when each PBK entry was pushed, ssyd: the PBK depth when
+// each SSY entry was - a BRK unwinds the SYNC entries above its PBK and a SYNC the BRK entries above its SSY, as the
+// hardware's one stack does. sfl / pfl: the floor of each stack - entries below it came from paths that met with
+// stacks of other depths, so their positions mean different entries on those paths: a pop down into them fails.
+enum { FLAT_DMAX = 16, FSET_MAX = 8, FSETS = 512 };
+typedef struct {
+    uint8_t seen, nssy, npbk, sfl, pfl;
+    uint32_t ssy[FLAT_DMAX], pbk[FLAT_DMAX];
+    uint8_t pbkd[FLAT_DMAX], ssyd[FLAT_DMAX];
+} FlatSt;
+// An entry two paths disagree on is the set of the addresses it can hold (up to FSET_MAX, interned: FLAT_SET | index),
+// or FLAT_UNK past that. A SYNC that pops a set skips at run time to the address its push left (fs_<depth>); the
+// analysis follows each address in the set.
+#define FLAT_UNK 0xFFFFFFFFu
+#define FLAT_SET 0x80000000u
+typedef struct { uint32_t v[FSETS][FSET_MAX]; uint8_t n[FSETS]; int count; } FlatSets;
+static int fset_members(const FlatSets *fs, uint32_t a, uint32_t *out) {
+    if (a == FLAT_UNK) return -1;
+    if (a & FLAT_SET) {
+        int i = (int)(a & ~FLAT_SET);
+        if (i >= fs->count) return -1;
+        memcpy(out, fs->v[i], fs->n[i] * sizeof *out);
+        return fs->n[i];
+    }
+    out[0] = a;
+    return 1;
+}
+static uint32_t fset_merge(FlatSets *fs, uint32_t a, uint32_t b) {
+    if (a == b) return a;
+    uint32_t ma[FSET_MAX], mb[FSET_MAX], u[2 * FSET_MAX];
+    int na = fset_members(fs, a, ma), nb = fset_members(fs, b, mb), n = 0;
+    if (na < 0 || nb < 0) return FLAT_UNK;
+    for (int i = 0; i < na; i++) u[n++] = ma[i];
+    for (int j = 0; j < nb; j++) {
+        bool dup = false;
+        for (int i = 0; i < na; i++) dup |= u[i] == mb[j];
+        if (!dup) u[n++] = mb[j];
+    }
+    if (n > FSET_MAX) return FLAT_UNK;
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && u[j - 1] > u[j]; j--) { uint32_t t = u[j]; u[j] = u[j - 1]; u[j - 1] = t; }
+    for (int i = 0; i < fs->count; i++)
+        if (fs->n[i] == n && !memcmp(fs->v[i], u, n * sizeof *u)) return FLAT_SET | (uint32_t)i;
+    if (fs->count == FSETS) return FLAT_UNK;
+    memcpy(fs->v[fs->count], u, n * sizeof *u);
+    fs->n[fs->count] = (uint8_t)n;
+    return FLAT_SET | (uint32_t)fs->count++;
+}
+// Two paths' stacks meeting -> *m. Entries are aligned from the bottom; where the depths differ the merged stack is the
+// shorter one with its floor at its depth (the longer path's extra entries sit on top: nothing that was there may be
+// popped). The other stack's depth recorded with each entry is clamped to the merged depth and must then agree.
+static bool flat_st_merge(FlatSets *fs, const FlatSt *a, const FlatSt *b, FlatSt *m) {
+    FlatSt r = *a;
+    uint8_t ns = a->nssy < b->nssy ? a->nssy : b->nssy, np = a->npbk < b->npbk ? a->npbk : b->npbk;
+    for (int s = 0; s < 2; s++) {
+        int na = s ? a->npbk : a->nssy, nb = s ? b->npbk : b->nssy, n = s ? np : ns, other = s ? ns : np;
+        const uint32_t *va = s ? a->pbk : a->ssy, *vb = s ? b->pbk : b->ssy;
+        const uint8_t *xa = s ? a->pbkd : a->ssyd, *xb = s ? b->pbkd : b->ssyd;
+        uint32_t *vr = s ? r.pbk : r.ssy;
+        uint8_t *xr = s ? r.pbkd : r.ssyd;
+        memset(vr, 0, FLAT_DMAX * sizeof *vr);
+        memset(xr, 0, FLAT_DMAX);
+        for (int i = 0; i < n; i++) {
+            uint8_t x1 = xa[i + na - n], x2 = xb[i + nb - n];
+            if (x1 > other) x1 = (uint8_t)other;
+            if (x2 > other) x2 = (uint8_t)other;
+            if (x1 != x2) return false;
+            xr[i] = x1;
+            vr[i] = fset_merge(fs, va[i + na - n], vb[i + nb - n]);
+        }
+        int fa = s ? a->pfl : a->sfl, fb = s ? b->pfl : b->sfl, f = fa > fb ? fa : fb;
+        if (na != nb) f = n;
+        if (f > n) f = n;
+        if (s) r.npbk = (uint8_t)n, r.pfl = (uint8_t)f;
+        else r.nssy = (uint8_t)n, r.sfl = (uint8_t)f;
+    }
+    r.seen = a->seen;
+    *m = r;
+    return true;
+}
+
+// A stack (top first: [0] is the newest entry) cut down to its `keep` oldest entries - what a BRK does to the SYNC
+// entries pushed after its PBK, and a SYNC to the BRK entries pushed after its SSY. (Until 2026-12-09 this kept the
+// newest ones: the count was cut, which drops the bottom of a top-first array.)
+static void flat_unwind(uint32_t *v, uint8_t *aux, uint8_t *n, uint8_t keep) {
+    if (*n <= keep) return;
+    int drop = *n - keep;
+    memmove(v, v + drop, keep * sizeof *v);
+    memmove(aux, aux + drop, keep);
+    *n = keep;
+}
+
 // body -> *out (the straight-line form, without the tgt declaration); false: keep the state machine
 static bool glsl_flatten(Ctx *c, const char *body, Str *out) {
     if (c->brx_unknown) return flat_fail("a computed branch without a known table");
@@ -2644,10 +2736,9 @@ static bool glsl_flatten(Ctx *c, const char *body, Str *out) {
     }
     if (ok && depth) ok = false, why = "unbalanced braces";
     // the stacks along every path (forward branches only: each token is reached with one stack state)
-    enum { DMAX = 16 };
-    // (pbkd: the SSY depth when each PBK entry was pushed - a BRK unwinds the SYNC entries above its PBK, as the
-    // hardware's one stack does: a break out of an if inside a loop or switch)
-    typedef struct { uint8_t seen, nssy, npbk; uint32_t ssy[DMAX], pbk[DMAX]; uint8_t pbkd[DMAX], ssyd[DMAX]; } St;
+    enum { DMAX = FLAT_DMAX };
+    typedef FlatSt St;
+    FlatSets *fsets = ok ? calloc(1, sizeof *fsets) : NULL;
     St *S = ok ? calloc(nt + 1, sizeof *S) : NULL;
     uint32_t *res = ok ? calloc(nt + 1, sizeof *res) : NULL;  // a pop's resolved target (0: never reached)
     size_t *lab = NULL;  // token index of each label, by search
@@ -2657,7 +2748,6 @@ static bool glsl_flatten(Ctx *c, const char *body, Str *out) {
 #define LABEL_TOK(addr, outk) do { outk = (size_t)-1; for (size_t q_ = 0; q_ < nt; q_++) if (T[q_].kind == FT_LABEL && T[q_].arg == (addr)) { outk = q_; break; } } while (0)
 #define PUSH_WORK(kk, ss) do { if (nw == wcap) W = realloc(W, (wcap *= 2) * sizeof *W); W[nw].k = (kk); W[nw].st = (ss); W[nw].from = k_from_; nw++; } while (0)
     enum { LMAX = 64 };
-#define FLAT_UNK 0xFFFFFFFFu
     static int merge_e = -2;  // LARECOMP_SHADER_FLAT_MERGE=0/1, else with flat_loops_on
     if (merge_e == -2) { const char *v = getenv("LARECOMP_SHADER_FLAT_MERGE"); merge_e = v ? atoi(v) != 0 : -1; }
     bool merge_on = merge_e >= 0 ? merge_e : flat_loops_on();
@@ -2679,18 +2769,16 @@ static bool glsl_flatten(Ctx *c, const char *body, Str *out) {
             if (S[k].seen) {
                 bool same = S[k].nssy == st.nssy && S[k].npbk == st.npbk && !memcmp(S[k].ssy, st.ssy, sizeof st.ssy[0] * st.nssy) &&
                             !memcmp(S[k].pbk, st.pbk, sizeof st.pbk[0] * st.npbk);
-                // (paths meeting with stacks of the same depths but other entries: those entries become unknown - fine
-                // as long as nothing pops one; a pop of one fails below. The merged state goes on from here again.)
-                if (!same && merge_on && S[k].nssy == st.nssy && S[k].npbk == st.npbk && !memcmp(S[k].pbkd, st.pbkd, st.npbk)) {
-                    St m = S[k];
-                    for (int q = 0; q < m.nssy; q++) if (m.ssy[q] != st.ssy[q]) m.ssy[q] = FLAT_UNK;
-                    for (int q = 0; q < m.npbk; q++) if (m.pbk[q] != st.pbk[q]) m.pbk[q] = FLAT_UNK;
+                // (paths meeting with other stacks: flat_st_merge - the merged state goes on from here again, unless it
+                // is no more general than what was seen. Merged also when the entries agree: the floors may not.)
+                St m;
+                if (merge_on && flat_st_merge(fsets, &S[k], &st, &m)) {
                     if (!memcmp(&m, &S[k], sizeof m)) break;  // (already that general: nothing new)
                     S[k] = m;
                     st = m;
                     goto visit;
                 }
-                if (!same)
+                if (!same || merge_on)
                 {
                     static char wb[512];
                     int o = snprintf(wb, sizeof wb, "the stacks differ between paths (token %zu kind %d arg %u line '%.60s'; seen ssy", k, T[k].kind, T[k].arg, L[T[k].line]);
@@ -2730,34 +2818,67 @@ static bool glsl_flatten(Ctx *c, const char *body, Str *out) {
                     uint32_t *a = t->kind == FT_POP_SSY ? nx.ssy : nx.pbk;
                     uint8_t *n = t->kind == FT_POP_SSY ? &nx.nssy : &nx.npbk;
                     if (!*n) { ok = false, why = "a pop of an empty stack"; break; }
+                    if (*n <= (t->kind == FT_POP_SSY ? nx.sfl : nx.pfl)) {
+                        static char wb4[200];
+                        snprintf(wb4, sizeof wb4, "a pop below where paths of other stack depths met (%s pop token %zu, depth %d, floor %d, from token %zu)",
+                                 t->kind == FT_POP_SSY ? "SYNC" : "BRK", k, *n, t->kind == FT_POP_SSY ? nx.sfl : nx.pfl, wfrom);
+                        ok = false, why = wb4;
+                        break;
+                    }
                     to = a[0];
-                    if (to == FLAT_UNK && merge_on && t->kind == FT_POP_SSY) {
+                    if ((to & FLAT_SET) && merge_on && t->kind == FT_POP_SSY) {
                         // A SYNC whose join target depends on the path: the pushes at its depth write their address
-                        // to a variable (fs_<depth>) and it skips to that one at run time - every such push must name a
-                        // label after this pop (checked when the analysis is done: dyn_ok below).
+                        // to a variable (fs_<depth>) and it skips to that one at run time. Every address it can hold
+                        // must be a label after this pop (the skip only goes forward); the analysis follows each one.
+                        uint32_t mem[FSET_MAX];
+                        int nm = fset_members(fsets, to, mem);
+                        if (nm < 0) { ok = false, why = "a pop of an entry two paths disagree on"; break; }
                         int d = *n - 1;
                         dynd[k] = d + 1;
                         memmove(a, a + 1, (*n - 1) * sizeof *a);
-                        if (brk_unwind_on() && nx.npbk > nx.ssyd[0]) nx.npbk = nx.ssyd[0];
+                        if (brk_unwind_on()) flat_unwind(nx.pbk, nx.pbkd, &nx.npbk, nx.ssyd[0]);
                         memmove(nx.ssyd, nx.ssyd + 1, *n - 1);
                         (*n)--;
-                        for (size_t j = 0; j < nt; j++)
-                            if (T[j].kind == FT_PUSH_SSY && S[j].seen && S[j].nssy == d) {
-                                size_t tj;
-                                LABEL_TOK(T[j].arg, tj);
-                                if (tj != (size_t)-1 && tj > k) PUSH_WORK(tj, nx);
+                        for (int q = 0; q < nm && ok; q++) {
+                            size_t tj;
+                            LABEL_TOK(mem[q], tj);
+                            if (tj != (size_t)-1 && tj <= k && flat_loops_on() && S[tj].seen) {
+                                // An address before the pop: a loop from that label to here, as a backward branch makes
+                                // one (`} while (tgt == <label>)` after this pop; a forward address leaves the loop and
+                                // skips on). The loop's label goes on with the merged state, as at a back edge.
+                                St m;
+                                if (!flat_st_merge(fsets, &S[tj], &nx, &m)) { ok = false, why = "a loop's stacks differ (run-time join)"; break; }
+                                if (memcmp(&m, &S[tj], sizeof m)) PUSH_WORK(tj, nx);  // (merged there when it's taken)
+                                int li = -1;
+                                for (int r2 = 0; r2 < nloop; r2++) if (loop_s[r2] == tj) li = r2;
+                                if (li < 0) {
+                                    if (nloop == LMAX) { ok = false, why = "too many loops"; break; }
+                                    li = nloop++, loop_s[li] = tj, loop_e[li] = k;
+                                } else if (k > loop_e[li]) loop_e[li] = k;
+                                continue;
                             }
+                            if (tj == (size_t)-1 || tj <= k) {
+                                static char wb3[320];
+                                int o = snprintf(wb3, sizeof wb3, "a run-time join target before its SYNC (pop token %zu depth %d, target %u at token %zd; all:", k, d, mem[q], tj == (size_t)-1 ? (ssize_t)-1 : (ssize_t)tj);
+                                for (int r2 = 0; r2 < nm && o < 280; r2++) o += snprintf(wb3 + o, sizeof wb3 - o, " %u", mem[r2]);
+                                snprintf(wb3 + o, sizeof wb3 - o, "; in %d loops)", nloop);
+                                ok = false, why = wb3;
+                                break;
+                            }
+                            PUSH_WORK(tj, nx);
+                        }
+                        if (!ok) break;
                         if (!cond) break;
                         continue;
                     }
-                    if (to == FLAT_UNK) { ok = false, why = "a pop of an entry two paths disagree on"; break; }
+                    if (to & FLAT_SET) { ok = false, why = "a pop of an entry two paths disagree on"; break; }
                     memmove(a, a + 1, (*n - 1) * sizeof *a);
                     if (t->kind == FT_POP_PBK && brk_unwind_on()) {
-                        if (nx.nssy > nx.pbkd[0]) nx.nssy = nx.pbkd[0];  // (the SYNC entries pushed inside: gone)
+                        flat_unwind(nx.ssy, nx.ssyd, &nx.nssy, nx.pbkd[0]);  // (the SYNC entries pushed inside: gone)
                         memmove(nx.pbkd, nx.pbkd + 1, *n - 1);
                     } else if (t->kind == FT_POP_PBK) memmove(nx.pbkd, nx.pbkd + 1, *n - 1);
                     else if (brk_unwind_on()) {  // (a SYNC: the BRK entries pushed after its SSY, gone the same way)
-                        if (nx.npbk > nx.ssyd[0]) nx.npbk = nx.ssyd[0];
+                        flat_unwind(nx.pbk, nx.pbkd, &nx.npbk, nx.ssyd[0]);
                         memmove(nx.ssyd, nx.ssyd + 1, *n - 1);
                     } else memmove(nx.ssyd, nx.ssyd + 1, *n - 1);
                     (*n)--;
@@ -2775,15 +2896,13 @@ static bool glsl_flatten(Ctx *c, const char *body, Str *out) {
                         ok = false, why = wb2;
                         break;
                     }
-                    if (S[tk].nssy != nx.nssy || S[tk].npbk != nx.npbk || memcmp(S[tk].ssy, nx.ssy, sizeof nx.ssy[0] * nx.nssy) ||
-                        memcmp(S[tk].pbk, nx.pbk, sizeof nx.pbk[0] * nx.npbk)) {
-                        bool g = merge_on && S[tk].nssy == nx.nssy && S[tk].npbk == nx.npbk && !memcmp(S[tk].pbkd, nx.pbkd, nx.npbk);
-                        if (!g) { ok = false, why = "a loop's stacks differ"; break; }
-                        St m = S[tk];  // (as two paths meeting: the loop runs again from its label with the merged state)
-                        for (int q = 0; q < m.nssy; q++) if (m.ssy[q] != nx.ssy[q]) m.ssy[q] = FLAT_UNK;
-                        for (int q = 0; q < m.npbk; q++) if (m.pbk[q] != nx.pbk[q]) m.pbk[q] = FLAT_UNK;
-                        if (memcmp(&m, &S[tk], sizeof m)) { S[tk] = m; m.seen = 0; S[tk].seen = 0; PUSH_WORK(tk, m); }
-                    }
+                    bool differ = S[tk].nssy != nx.nssy || S[tk].npbk != nx.npbk || memcmp(S[tk].ssy, nx.ssy, sizeof nx.ssy[0] * nx.nssy) ||
+                                  memcmp(S[tk].pbk, nx.pbk, sizeof nx.pbk[0] * nx.npbk);
+                    if (merge_on) {
+                        St m;  // (as two paths meeting: the loop runs again from its label with the merged state)
+                        if (!flat_st_merge(fsets, &S[tk], &nx, &m)) { ok = false, why = "a loop's stacks differ"; break; }
+                        if (memcmp(&m, &S[tk], sizeof m)) PUSH_WORK(tk, nx);  // (merged there when it's taken)
+                    } else if (differ) { ok = false, why = "a loop's stacks differ"; break; }
                     int li = -1;
                     for (int q = 0; q < nloop; q++) if (loop_s[q] == tk) li = q;
                     if (li < 0) {
@@ -2820,16 +2939,8 @@ static bool glsl_flatten(Ctx *c, const char *body, Str *out) {
         }
     }
     // (dynamic SYNCs) every push at a dynamic SYNC's depth names a label after it, which the analysis reached
-    for (size_t k = 0; ok && k < nt; k++) {
-        if (!dynd || !dynd[k]) continue;
-        ndyn++;
-        for (size_t j = 0; j < nt; j++) {
-            if (T[j].kind != FT_PUSH_SSY || !S[j].seen || S[j].nssy != dynd[k] - 1) continue;
-            size_t tj;
-            LABEL_TOK(T[j].arg, tj);
-            if (tj == (size_t)-1 || tj <= k || !S[tj].seen) { ok = false, why = "a run-time join target before its SYNC"; break; }
-        }
-    }
+    // (checked at each pop: its possible addresses are all labels after it)
+    for (size_t k = 0; ok && k < nt; k++) if (dynd && dynd[k]) ndyn++;
     // the loops must nest (disjoint or one inside the other), and no branch may enter one past its label from outside
     // other than forward into it - which the guarded form handles: the loop's code runs from that label on
     for (int a = 0; ok && a < nloop; a++)
@@ -2899,11 +3010,29 @@ static bool glsl_flatten(Ctx *c, const char *body, Str *out) {
 #undef OPEN
     } else {
         flat_fail(why);
+        // LARECOMP_SHADER_FLAT_LOG=2: the control tokens and the jump tables too (tools/za/flat_replay.py replays this analysis offline)
+        const char *lg = getenv("LARECOMP_SHADER_FLAT_LOG");
+        if (lg && atoi(lg) >= 2 && T) {
+            static const char *kn[] = {"LINE", "LAB", "PSSY", "PPBK", "SYNC", "BRK", "BRA", "BRX", "EXIT"};
+            fprintf(stderr, "[flat-skel] begin %zu tokens\n", nt);
+            for (size_t k = 0; k < nt; k++) {
+                if (T[k].kind == FT_LINE) continue;
+                fprintf(stderr, "[flat-skel] %zu %s %u %d", k, kn[T[k].kind], T[k].arg, T[k].guard >= 0);
+                if (T[k].kind == FT_BRX)
+                    for (int q = 0; q < c->nbrx; q++) {
+                        const char *u = strstr(L[T[k].line], "uint t = ");
+                        if (u && c->brx_pc[q] == (uint32_t)strtoul(u + 9, NULL, 10) - 8)
+                            for (int r = 0; r < c->brx_ntgt[q]; r++) fprintf(stderr, " t%u", c->brx_tgt[q][r]);
+                    }
+                fputc('\n', stderr);
+            }
+            fprintf(stderr, "[flat-skel] end\n");
+        }
     }
 #undef LABEL_TOK
 #undef PUSH_WORK
     for (size_t i = 0; i < nl; i++) free(L[i]);
-    free(L), free(T), free(S), free(res), free(W), free(lab), free(Sfrom), free(dynd);
+    free(L), free(T), free(S), free(res), free(W), free(lab), free(Sfrom), free(dynd), free(fsets);
     return ok;
 }
 
@@ -3867,7 +3996,7 @@ static uint64_t cache_key(const uint8_t *blob, size_t max_size, int stage, const
         if ((((const uint64_t *)code)[i] & 0xfff0000000000000ull) == 0xe250000000000000ull) return 0;  // BRX
     // (the straight-line switch is in the key: on and off translations of one shader differ, and a GPU that changes
     // the default - AMD - or a player's LARECOMP_SHADER_FLAT must not load the other form)
-    uint64_t v[7] = {(uint64_t)stage, max_size, maxwell_gmem_base, maxwell_gmem_size, (uint64_t)maxwell_flat_on() | (uint64_t)loop_guard() << 8 | (uint64_t)maxwell_guard_word << 32 | (uint64_t)maxwell_cs_no_gfast << 40 | (uint64_t)maxwell_cs_uniform_pc << 41 | (uint64_t)maxwell_gmem_bda << 42 | (uint64_t)stack_pack_on() << 43 | (uint64_t)nan_ops_on() << 44 | (uint64_t)(stage == STAGE_FRAGMENT && rsc_spec_on()) << 45 | (uint64_t)flat_loops_on() << 46 | (uint64_t)brx_bound_on() << 47 | (uint64_t)brk_unwind_on() << 48 | (uint64_t)(getenv("LARECOMP_SHADER_FLAT_MERGE") ? atoi(getenv("LARECOMP_SHADER_FLAT_MERGE")) != 0 : flat_loops_on()) * (3ull << 49), (uint64_t)quad_on() + 2 + 16 * (uint64_t)quad_deriv() + 64 * (uint64_t)!maxwell_output_layer + 128 * (uint64_t)quad_control_on() + 256 * (uint64_t)quad_lockstep(), stage == STAGE_COMPUTE ? maxwell_shared_bytes : 0};
+    uint64_t v[7] = {(uint64_t)stage, max_size, maxwell_gmem_base, maxwell_gmem_size, (uint64_t)maxwell_flat_on() | (uint64_t)loop_guard() << 8 | (uint64_t)maxwell_guard_word << 32 | (uint64_t)maxwell_cs_no_gfast << 40 | (uint64_t)maxwell_cs_uniform_pc << 41 | (uint64_t)maxwell_gmem_bda << 42 | (uint64_t)stack_pack_on() << 43 | (uint64_t)nan_ops_on() << 44 | (uint64_t)(stage == STAGE_FRAGMENT && rsc_spec_on()) << 45 | (uint64_t)flat_loops_on() << 46 | (uint64_t)brx_bound_on() << 47 | (uint64_t)brk_unwind_on() << 48 | (uint64_t)(getenv("LARECOMP_SHADER_FLAT_MERGE") ? atoi(getenv("LARECOMP_SHADER_FLAT_MERGE")) != 0 : flat_loops_on()) * (7ull << 49), (uint64_t)quad_on() + 2 + 16 * (uint64_t)quad_deriv() + 64 * (uint64_t)!maxwell_output_layer + 128 * (uint64_t)quad_control_on() + 256 * (uint64_t)quad_lockstep(), stage == STAGE_COMPUTE ? maxwell_shared_bytes : 0};
     uint64_t h = fnv(fnv(fnv(0xcbf29ce484222325ull, cache_build, sizeof cache_build), v, sizeof v), key, sizeof *key);
     h = fnv(h, blob, (size_t)(code - blob) + end * 8);
     return h ? h : 1;
