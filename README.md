@@ -95,6 +95,7 @@ Each commit has its own kill switch, and its message gives the measurements.
 | Render queue: a command list's fences found through a chain of its records, not a walk of the whole frame's stream | submit thread 22% → 9% of a core; process cycles −5.5% | `LARECOMP_PRESCAN_WALK=1` |
 | Five per-draw lookups of the render thread remembered (fragment-shader hash, stencil slots, index scans, image views, vertex-state history) | translation −0.52 ms a frame (−6.5%) | `LARECOMP_FSHASH_MEMO=0`, `LARECOMP_VK_NO_SLOT_MEMO=1`, `LARECOMP_IB_SCAN_MEMO=0`, `LARECOMP_VK_VIEW_MEMO=0` |
 | Shader translator: the straight-line form for shaders with loops and jump tables (shaders kept in the slow state machine 28 → 4) | a crowd compute program 0.56–0.79 → 0.14 ms; GPU −0.6 ms a frame | `LARECOMP_SHADER_FLAT_LOOPS=0` |
+| Shader translator: a fix to its branch-stack unwinding (it kept the newest entries, not the oldest), with sets of possible join targets and stacks of other depths merged - Lumiose's last two crowd compute programs now flatten too | those two programs 0.44–0.67 → 0.05–0.15 ms; GPU −0.8 ms a frame in the Rogue District crowd and battle, −0.1 ms on the original route | `LARECOMP_SHADER_FLAT_MERGE=0` |
 | Developer tools: the game's full call chains, function probes, PGO counters, an uncapped benchmark, per-draw GPU rows | diagnostics | — |
 
 All the rendering changes are limited to **Intel GPUs**: AMD and NVIDIA run exactly as upstream does. The hot-giants

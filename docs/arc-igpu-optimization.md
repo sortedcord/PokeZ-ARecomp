@@ -92,6 +92,7 @@ The earlier commits are in the README's table. This round added:
 | `d15e8c1` | Five per-draw lookups remembered: the fragment-shader hash, `stencil_slots`, `ib_overrun`'s index scan, `vk_image_view`, and the vertex-state history | Render-thread translation 7.99 → 7.47 ms a frame (−6.5%) |
 | `64b9077` | Shader translator (Intel): the straight-line form for shaders with loops and jump tables. Bounded BRX tables, BRK/SYNC stack unwinding, merged stack states, and run-time join targets. | Shaders kept in the state machine 28 → 4; crowd program `a1259556…` 0.56–0.79 → **0.14 ms**; GPU busy 11.1 / 11.2 → 10.4 / 10.7 ms; same image |
 | `d8a2bb3` | The developer tools above | — |
+| `c7fc883` | Shader translator: BRK/SYNC unwinding kept the newest stack entries instead of the oldest (a bug in `64b9077`); with it fixed, plus sets of possible join targets, floors where stacks of other depths meet, and run-time joins that loop back, the last two crowd programs flatten | Crowd `07aa…` 0.54–0.67 → **0.12–0.15 ms**, `612b…` 0.44–0.58 → **0.05–0.08 ms**; GPU a frame against the pushed translator: Rogue District 11.06 / 11.17 → **10.27 / 10.30 ms**, GDR 9.83 / 9.81 → 9.65 / 9.71 ms (docked, 1080p, AO off); no change in the other shaders' output |
 
 **How the translator change works.** The translator lifts Maxwell code into a GLSL `switch (pc)` inside a loop and
 emulates the SSY/PBK branch stacks. Its flattener rewrites that into straight-line guarded code, where a `tgt`
@@ -176,10 +177,8 @@ repeated.
 
 ## Roads not yet taken
 
-1. **The last 4 state-machine shaders.** Two are crowd compute programs (about 0.8 + 0.3 ms). Their join targets
-   depend on the path: some pushes at the same depth name earlier labels, or stacks of different depths meet. The fix
-   would be tracking the set of possible values per stack entry instead of "unknown", or a run-time join stack that
-   can also jump backward. Roughly −0.6 ms of GPU.
+1. ~~**The last state-machine crowd shaders.**~~ Done in `c7fc883`: a stack-unwinding bug was what held them back
+   (`LARECOMP_SHADER_FLAT_LOG=2` and `tools/za/flat_replay.py` found it offline). −0.8 ms of GPU in the crowd route.
 2. **The uncapped 10 ms frame.** At 1080p with AO off the GPU is the limit. The biggest remaining passes are the
    G-buffer (2.6 ms) and lighting (1.7 ms). Both are already in the straight-line form; the next step is per-shader
    compiler statistics (instructions, spills, SIMD width) against hand-optimised versions, with rewrites kept local.
