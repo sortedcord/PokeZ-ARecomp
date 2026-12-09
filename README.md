@@ -46,27 +46,28 @@ GPU's frame got about a third shorter, and the CPU got some room back.
 | Crowd compute (3 dispatches a frame) | 6.4 ms | 1.4 ms |
 | Character skinning | 1.2–4.6 ms | 0.1–0.2 ms |
 | CPU, whole process | — | ~10% less, then another ~12% (prescan chain, render-thread lookups) |
-| Uncapped frame time, Lumiose streets, 1080p, AO on (seconds 30–56) | — | **13.8 ms (72.6 fps)**, GPU-bound; 13.0 ms (77 fps) over the whole route |
+| Uncapped frame time, Lumiose streets, 1080p docked, AO on (seconds 30–56) | — | **13.8 ms (72.6 fps)**, GPU-bound; 13.0 ms (77 fps) over the whole route (not yet re-measured with AO off) |
 
 All numbers come from recorded input replayed on the same save, A/B against the previous commit with the runs
 interleaved, on AC at the GPU's full 2200 MHz.
 
-### Benchmarks on five replayed routes
+### Benchmarks on four replayed routes
 
-Every route holds **~59–60 fps on AC** (capped), and the GPU is the limit on all of them (render engine 78–94% busy;
-the translation thread always faster):
+At the standard test settings (**docked, native 1080p at render scale 1, AO off**; SMAA and water reflections on), every
+route holds **60 fps on AC**, with 99% or more of frames on time:
 
 | Route | FPS | Frames past 17 ms | GPU busy / frame | CPU (cores) |
 |---|---|---|---|---|
-| Lumiose, original route (docked) | 59.9 | <1% | 11.4 ms | 2.7 |
-| The same route, handheld settings | 59.8 | <1% | 12.8 ms | 2.7 |
-| Centrico Plaza: Mega Shard Blasting Run | 59.4 | 12% | 13.8 ms | 3.0 |
-| Saison Canalside: Water Reflection test | 58.9 | 16% | 13.8 ms | 2.7 |
-| Rogue District: Extended Play (crowd and battle, first half) | 59.0 | 16% | 14.4 ms | 3.0 |
+| Lumiose, the original route | 59.9 | <1% | 10.0 ms | 2.5 |
+| Centrico Plaza: Mega Shard Blasting Run | 60.0 | <1% | 10.8 ms | 3.0 |
+| Saison Canalside: Water Reflection test | 59.7 | ~1% | 10.7 ms | 2.6 |
+| Rogue District: Extended Play (crowd, cutscene, battle; first half) | 59.9 | <1% | 11.2 ms | 3.0 |
 
-The full tables (frame-time percentiles, per-pass GPU time, threads, power, uncapped headroom, what could not be
-measured) are in [docs/benchmarks.md](docs/benchmarks.md). The measurements include a local profile-guided build of the
-game code (about 11% less CPU) that isn't in this repository.
+The GPU sets the limit (render engine 69–76% busy), with the command-list translation thread close behind (6.6–8 ms a
+frame). Handheld mode and AO together cost about 3 ms more GPU a frame on these routes, for the same 1080p image. The
+full tables (frame-time percentiles, per-pass GPU time, threads, power, the comparison with handheld and AO, what could
+not be measured) are in [docs/benchmarks.md](docs/benchmarks.md). The measurements include a local profile-guided build
+of the game code (about 11% less CPU) that isn't in this repository.
 
 ### The changes
 
