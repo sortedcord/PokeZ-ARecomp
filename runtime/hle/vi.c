@@ -14,7 +14,10 @@ uint64_t g_native_window;
 
 static void *vsync_thread(void *arg) {
     (void)arg;
-    const uint64_t period = 16666667;
+    // (benchmark) LARECOMP_VSYNC_HZ=<hz>: the emulated vsync at another rate - with LARECOMP_PRESENT_INTERVAL=0 and
+    // frame_dt (the world's step from the wall clock), how fast frames can go, not the console's 60
+    const uint64_t period = getenv("LARECOMP_VSYNC_HZ") && atoi(getenv("LARECOMP_VSYNC_HZ")) > 0
+                                ? 1000000000ull / (uint64_t)atoi(getenv("LARECOMP_VSYNC_HZ")) : 16666667;
     plat_thread_realtime(period);
     plat_thread_perf_core(PLAT_PERF_VSYNC);
     uint64_t next = plat_now_ns();

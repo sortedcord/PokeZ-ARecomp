@@ -700,7 +700,7 @@ static void trpfd_unlist(const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
     for (int i = 0; i < rom_nfiles && !rf; i++) if (!strcmp(rom_files[i].path, "arc/data.trpfd")) rf = &rom_files[i];
     trinity = rf != NULL;
     layer_init();
-    if (!rf || !nlayers) return;
+    if (!rf || (!nlayers && !getenv("LARECOMP_FS_UNLIST"))) return;
     NewFile *all = NULL;
     int n = 0, cap = 0;
     for (int r = 0; r < nlayers; r++) walk_new(layer_root[r], "", NULL, 0, &all, &n, &cap);
@@ -711,6 +711,19 @@ static void trpfd_unlist(const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
         hs[i] = x;
     }
     free(all);
+    {   // (research) LARECOMP_FS_UNLIST=<file of hex FNV-1a 64 path hashes, one a line>: those taken out of the list too,
+        // so the game opens them as loose files by path (and finds none unless a mod has them) - to learn their paths
+        const char *e = getenv("LARECOMP_FS_UNLIST");
+        FILE *uf = e ? fopen(e, "r") : NULL;
+        char line[64];
+        while (uf && fgets(line, sizeof line, uf)) {
+            uint64_t x = strtoull(line, NULL, 16);
+            if (!x) continue;
+            hs = realloc(hs, sizeof *hs * (n + 2));
+            hs[n++] = x;
+        }
+        if (uf) { fclose(uf); LOG("[fs] LARECOMP_FS_UNLIST: %d hashes in all\n", n); }
+    }
     qsort(hs, n, sizeof *hs, u64_cmp);
     uint8_t *d = malloc(rf->size);
     if (base_pread(d, rf->size, rf->off) != (ssize_t)rf->size) { free(d); free(hs); return; }

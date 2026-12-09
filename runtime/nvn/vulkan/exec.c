@@ -662,6 +662,7 @@ void vk_devlost_dump(void) {
             else LOG("[vk]   #%llu %s\n", (unsigned long long)m, dl_ring[(m - 1) & (DL_N - 1)]);
         }
 }
+static char gp_pass_label[160];  // (the last pass row's label: LARECOMP_GPUPROF_DRAWS)
 static void gp_mark(VkCommandBuffer cb, const char *fmt, ...) {
     if (!g_gpuprof_frame || gp_n >= 511) return;
     if (!gp_qp) {
@@ -674,6 +675,7 @@ static void gp_mark(VkCommandBuffer cb, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(gp_label[gp_n], sizeof gp_label[0], fmt, ap);
     va_end(ap);
+    if (!strncmp(gp_label[gp_n], "pass:", 5)) snprintf(gp_pass_label, sizeof gp_pass_label, "%s", gp_label[gp_n]);
     gp_draws[gp_n] = 0;
     gp_cs[gp_n] = 0;
     gp_n++;
@@ -7221,8 +7223,10 @@ static bool translate_compute(CsProg *cp, const uint8_t *code, size_t max, uint6
         char path[96];
         if (cp->variant) snprintf(path, sizeof path, "build/glsl/%llx_v%d.comp", (unsigned long long)addr, cp->variant);  // (a sweep variant)
         else snprintf(path, sizeof path, "build/glsl/%llx.comp", (unsigned long long)addr);
+        if (!addr && cp->si->msl)  // (a prepared program: no address - its text's hash names it)
+            snprintf(path, sizeof path, "build/glsl/prep_%016llx.comp", (unsigned long long)hmix(1469598103934665603ull, cp->si->msl, strlen(cp->si->msl)));
         FILE *f = fopen(path, "wb");
-        if (f) { fputs(cp->si->msl ? cp->si->msl : cp->si->error, f); fclose(f); }
+        if (f) { fputs(cp->si->msl ? cp->si->msl : cp->si->error, f); fprintf(f, "\n// local %u %u %u\n", cp->local[0], cp->local[1], cp->local[2]); fclose(f); }
     }
     pthread_mutex_unlock(&translate_lock);
     cp->p.vi = cp->si;
@@ -7859,8 +7863,9 @@ static void dispatch_compute_(uint32_t gx, uint32_t gy, uint32_t gz) {
     vk_end_pass();
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
-    gp_mark(cb, "dispatch %ux%ux%u (local %ux%ux%u) cs %llx gmem %d%s", gx, gy, gz, cp->local[0], cp->local[1], cp->local[2],
-            (unsigned long long)st.program->stages[5].code_addr, cp->si->uses_gmem, cp->variant ? " (sweep variant)" : "");
+    gp_mark(cb, "dispatch %ux%ux%u (local %ux%ux%u) cs %llx gmem %d%s glsl %016llx", gx, gy, gz, cp->local[0], cp->local[1], cp->local[2],
+            (unsigned long long)st.program->stages[5].code_addr, cp->si->uses_gmem, cp->variant ? " (sweep variant)" : "",
+            g_gpuprof_frame && cp->si->msl ? (unsigned long long)hmix(1469598103934665603ull, cp->si->msl, strlen(cp->si->msl)) : 0ull);
     if (g_gpuprof_frame && gp_n) gp_cs[gp_n - 1] = cs_hash ? cs_hash : shader_stage_hash(&st.program->stages[5]);
     dl_note("dispatch %ux%ux%u cs %llx gmem %d", gx, gy, gz, (unsigned long long)st.program->stages[5].code_addr, cp->si->uses_gmem);
     if (dl_on > 0) vk_checkpoint(cb, dl_n);
@@ -9180,6 +9185,22 @@ static void draw_(CmdRec *r, bool indexed) {
         } else if (!use_index) rec_CmdDraw(cb, count, run_n[ri], first, base_inst + run_at[ri]);
         else rec_CmdDrawIndexed(cb, icount, run_n[ri], 0, base_vertex, base_inst + run_at[ri]);
     }
+    {   // (debug) LARECOMP_GPUPROF_DRAWS=<text>: in the profiled frame, a row per draw in the passes whose label has <text>
+        static const char *pd = (const char *)1;
+        if (pd == (const char *)1) pd = ENV("LARECOMP_GPUPROF_DRAWS");
+        bool pm = pd && g_gpuprof_frame && gp_n < 500;  // (<text>: words joined by '_', each in the label)
+        for (const char *w = pd; pm && w && *w;) {
+            const char *e = strchr(w, '_');
+            size_t n = e ? (size_t)(e - w) : strlen(w);
+            char tok[64];
+            snprintf(tok, sizeof tok, "%.*s", (int)(n < 63 ? n : 63), w);
+            if (n && !strstr(gp_pass_label, tok)) pm = false;
+            w = e ? e + 1 : NULL;
+        }
+        if (pm)
+            gp_mark(cb, "  draw vs %016llx fs %016llx count %u inst %u%s", (unsigned long long)pr->hash[0], (unsigned long long)pr->hash[1],
+                    use_index ? icount : count, inst, g_ind_gpu && ind_ok ? " (GPU parameters)" : "");
+    }
     if (lighting && nruns == 1 && planar_on())  // (and the lighting, onto the mirrored G-buffer)
         planar_light(pr, pp, fii, vset, dyn, nv_dyn, rs0, tint, vl.used_streams, &pl_dc);
     if (rd.n && rd_enabled()) {
@@ -9256,6 +9277,28 @@ static void draw_(CmdRec *r, bool indexed) {
             snprintf(gp_label[gp_n - 1] + l, sizeof gp_label[0] - l, ", first fs %016llx", (unsigned long long)g_cur_fs_hash);
         }
         gp_draws[gp_n - 1]++;
+        static int gdump = -1;  // (debug) LARECOMP_GPUPROF_DUMP=1: the profiled frame's programs, per row -> build/gpuprof/
+        if (gdump < 0) gdump = ENV("LARECOMP_GPUPROF_DUMP") != NULL;
+        if (gdump) {
+            static const Prog *seen[4096];
+            static int nseen, nrow[512];
+            bool dup = false;
+            for (int i = 0; i < nseen && !dup; i++) dup = seen[i] == pr;
+            if (!dup && nseen < 4096) {
+                seen[nseen++] = pr;
+                mkdir("build/gpuprof", 0755);
+                for (int sg = 0; sg < 2; sg++) {
+                    const ShaderInfo *si = sg ? pr->fi : pr->vi;
+                    if (!si || !si->msl) continue;
+                    char path[128];
+                    snprintf(path, sizeof path, "build/gpuprof/r%03d_%02d_%016llx.%s", gp_n - 1, nrow[gp_n - 1] < 99 ? nrow[gp_n - 1] : 99,
+                             (unsigned long long)pr->hash[sg], sg ? "frag" : "vert");
+                    FILE *f = fopen(path, "wb");
+                    if (f) { fputs(si->msl, f); fprintf(f, "\n// row %d: %s\n// draws of this row so far %u\n", gp_n - 1, gp_label[gp_n - 1], gp_draws[gp_n - 1]); fclose(f); }
+                }
+                nrow[gp_n - 1]++;
+            }
+        }
     }
 }
 

@@ -144,6 +144,15 @@ python -I tools/devtools/analysis/cells.py tools/devtools/analysis build/fullcap
 | `LARECOMP_POOL_WATCH=<addr>:<len>` | Logs what changes a guest memory range. |
 | `LARECOMP_ARGS_TRACE=<frame>:<lo>:<len>` | Logs changes to indirect draw arguments. Slow. |
 | `LARECOMP_FS_MBPS=<n>` | Limits RomFS reads to the speed of slow storage. |
+| `LARECOMP_GUEST_SAMPLE=<delay>,<s>` | (Linux) Samples the game's whole call chains through its own frame pointers (`x29` and the frame records in guest memory), on a process CPU-time timer, into `build/gsamples.txt` with the process's memory map. Perf's unwinders stop after a few frames of recompiled code. |
+| `LARECOMP_PROBE_FN=<addr>,...` | Hooks up to 8 lifted functions at their entry pads: calls per second, and on a few calls their arguments, the C++ class names of the objects `x0` points to (RTTI, where the game has it) and the strings its first 0x200 bytes point to. |
+| `LARECOMP_PROBE_STRFN=<addr>,<reg>` | Every distinct string a function gets in `x<reg>` into `build/probe_strings.txt`, e.g. `nn::fs::OpenFile`'s paths. |
+| `LARECOMP_FS_UNLIST=<file>` | Takes the FNV-1a 64 path hashes listed in `<file>` out of the served `arc/data.trpfd`, so the game asks for those files by path (with the probe above: learn their paths). |
+| `LARECOMP_PGO_DUMP=<s>[,<s>...]` | A game library built with `-fprofile-generate` writes its counters at those seconds (`LLVM_PROFILE_FILE`; `LARECOMP_PGO_WRITE_OFF=<hex>`: the hidden `__llvm_profile_write_file`'s offset, from `nm`). |
+| `LARECOMP_VSYNC_HZ=<hz>` | The emulated vsync at another rate. With `LARECOMP_PRESENT_INTERVAL=0` and the constant game speed setting: an uncapped benchmark (how fast frames can go, not the console's 60). |
+| `LARECOMP_GPUPROF_DUMP=1` | With `LARECOMP_GPUPROF_AT`: every program the profiled frame draws with, per row, into `build/gpuprof/`. |
+| `LARECOMP_GPUPROF_DRAWS=<words>` | With `LARECOMP_GPUPROF_AT`: a row per draw in the passes whose label has all the `_`-joined words. |
+| `LARECOMP_SHADER_FLAT_LOG=1` | Why a shader keeps the state machine instead of the straight-line form (tokens, both paths' stacks). |
 
 `CLAUDE.md` has the list of kill switches and profiling options.
 

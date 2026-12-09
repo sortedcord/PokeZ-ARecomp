@@ -1,4 +1,7 @@
 // Loads the recompiled game code library (runtime/gamelib.h).
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE  // (dlinfo: LARECOMP_PGO_DUMP below)
+#endif
 #include "gamelib.h"
 
 #include <stdio.h>
@@ -391,6 +394,11 @@ static const GameLibTables *open_lib(const char *path, const char *want) {
 #else
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h) { snprintf(g_error, sizeof g_error, "%s", dlerror()); return NULL; }
+    {   // (profiling) LARECOMP_PGO_DUMP=<s>[,<s>...]: a game library built with -fprofile-generate writes its counters
+        // (LLVM_PROFILE_FILE) at those seconds after loading - the process is ended, not exited, so atexit never runs
+        extern void gamelib_pgo_dump_start(void *h);
+        gamelib_pgo_dump_start(h);
+    }
     GameLibEntry entry = (GameLibEntry)dlsym(h, GAMELIB_ENTRY);
 #endif
     if (!entry) { snprintf(g_error, sizeof g_error, "%s: not game code", path); return NULL; }
@@ -459,3 +467,33 @@ bool gamelib_load(const char *game_dir, char *why, size_t why_size) {
 }
 
 const GameLibTables *gamelib_tables(void) { return g_tables; }
+
+#ifdef __linux__
+#include <link.h>
+#include <pthread.h>
+static void *pgo_thread(void *h) {
+    const char *e = getenv("LARECOMP_PGO_DUMP");
+    int (*wr)(void) = (int (*)(void))dlsym(h, "__llvm_profile_write_file");
+    const char *off = getenv("LARECOMP_PGO_WRITE_OFF");  // (the profile runtime's symbols are hidden: its offset, from nm)
+    if (!wr && off) {
+        struct link_map *lm = NULL;
+        if (!dlinfo(h, RTLD_DI_LINKMAP, &lm) && lm) wr = (int (*)(void))(uintptr_t)(lm->l_addr + strtoull(off, NULL, 16));
+    }
+    if (!wr) { LOG("[pgo] the game library has no profile counters\n"); return NULL; }
+    double last = 0;
+    for (const char *p = e; p && *p;) {
+        double at = strtod(p, (char **)&p);
+        while (*p == ',') p++;
+        if (at > last) { struct timespec ts = {(time_t)(at - last), 0}; nanosleep(&ts, NULL); last = at; }
+        LOG("[pgo] counters written at %.0f s: %d\n", at, wr());
+    }
+    return NULL;
+}
+void gamelib_pgo_dump_start(void *h) {
+    if (!getenv("LARECOMP_PGO_DUMP")) return;
+    pthread_t t;
+    if (!pthread_create(&t, NULL, pgo_thread, h)) pthread_detach(t);
+}
+#else
+void gamelib_pgo_dump_start(void *h) { (void)h; }
+#endif

@@ -399,6 +399,8 @@ static void thread_start(KThread *t) {
 }
 
 KThread *kernel_create_main_thread(uint64_t entry, uint64_t stack_size, int prio) {
+    { extern void kernel_guest_sampler_start(void); kernel_guest_sampler_start(); }  // (LARECOMP_GUEST_SAMPLE, below)
+    { extern void probe_install(void); probe_install(); }  // (LARECOMP_PROBE_FN: hle/probe.c)
     uint64_t stack = STACK_BASE + STACK_SIZE - ((stack_size + 0xFFFF) & ~0xFFFFull);
     region_add(stack, stack_size, 0xB, 3);
     KThread *t = thread_new(entry, 0, stack + stack_size, prio, 0);
@@ -1405,3 +1407,98 @@ KSharedMem *kernel_create_shared_memory(uint64_t size, void (*on_map)(KSharedMem
     *handle = kernel_new_handle(&s->obj);
     return s;
 }
+
+#ifdef __linux__
+// ---- guest call stacks, sampled (profiling; Linux). LARECOMP_GUEST_SAMPLE=<delay s>,<duration s>: after the delay,
+// a process CPU-time timer (SIGPROF, delivered to the thread that is running) samples, every millisecond of the
+// process's CPU, the host instruction pointer and the guest's frame-pointer chain: the guest code keeps x29 in
+// Cpu.x[29] and its frame records ({fp, lr}) in guest memory, as on the console - so the stack is the game's whole call
+// chain, which the recompiled code's host frames don't give a profiler (perf's unwinders stop after a few frames).
+// Written to build/gsamples.txt ("tid rip lr0 lr1 ..." in hex, innermost first) with /proc/self/maps, for
+// tools/za/gstacks.py.
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+enum { GS_MAX = 120000, GS_DEPTH = 64 };
+typedef struct { uint32_t tid, n; uint64_t rip, lr[GS_DEPTH]; } GSample;
+static GSample *gs_buf;
+static _Atomic uint32_t gs_n;
+static void gs_handler(int sig, siginfo_t *si, void *uc_) {
+    (void)sig; (void)si;
+    uint32_t i = atomic_fetch_add_explicit(&gs_n, 1, memory_order_relaxed);
+    if (i >= GS_MAX) return;
+    GSample *s = &gs_buf[i];
+    ucontext_t *uc = uc_;
+    s->tid = (uint32_t)syscall(SYS_gettid);
+#if defined(__x86_64__)
+    s->rip = (uint64_t)uc->uc_mcontext.gregs[16];  // (REG_RIP: _GNU_SOURCE's name)
+#elif defined(__aarch64__)
+    s->rip = (uint64_t)uc->uc_mcontext.pc;
+#endif
+    s->n = 0;
+    KThread *t = t_cur;
+    if (!t) return;
+    uint64_t fp = t->cpu.x[29];
+    s->lr[s->n++] = t->cpu.x[30];  // (the current function's return address, before its frame record is written)
+    for (int d = 0; d < GS_DEPTH - 1; d++) {
+        if (fp < GUEST_LO || fp >= GUEST_HI - 16 || (fp & 7)) break;
+        uint64_t next = *(const uint64_t *)(uintptr_t)fp, lr = *(const uint64_t *)(uintptr_t)(fp + 8);
+        if (lr < GUEST_LO || lr >= GUEST_HI) break;
+        s->lr[s->n++] = lr;
+        if (next <= fp) break;  // (the stack grows down: callers' records lie above)
+        fp = next;
+    }
+}
+static void *gs_thread(void *arg) {
+    double delay = 30, dur = 12;
+    sscanf((const char *)arg, "%lf,%lf", &delay, &dur);
+    gs_buf = calloc(GS_MAX, sizeof *gs_buf);
+    if (!gs_buf) return NULL;
+    struct timespec d = {(time_t)delay, (long)((delay - (time_t)delay) * 1e9)};
+    nanosleep(&d, NULL);
+    struct sigaction sa = {0};
+    sa.sa_sigaction = gs_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGPROF, &sa, NULL);
+    timer_t tm;
+    struct sigevent sev = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGPROF};
+    if (timer_create(CLOCK_PROCESS_CPUTIME_ID, &sev, &tm)) { LOG("[gsample] no timer\n"); return NULL; }
+    struct itimerspec its = {.it_interval = {0, 1000000}, .it_value = {0, 1000000}};
+    timer_settime(tm, 0, &its, NULL);
+    LOG("[gsample] sampling for %.0f s\n", dur);
+    struct timespec du = {(time_t)dur, (long)((dur - (time_t)dur) * 1e9)};
+    nanosleep(&du, NULL);
+    timer_delete(tm);
+    struct timespec settle = {0, 50000000};
+    nanosleep(&settle, NULL);
+    uint32_t n = atomic_load(&gs_n);
+    if (n > GS_MAX) n = GS_MAX;
+    FILE *f = fopen("build/gsamples.txt", "w");
+    if (!f) return NULL;
+    FILE *m = fopen("/proc/self/maps", "r");
+    char line[512];
+    while (m && fgets(line, sizeof line, m)) if (strstr(line, "lasgame") || strstr(line, "lasrecomp")) fprintf(f, "# map %s", line);
+    if (m) fclose(m);
+    for (uint32_t i = 0; i < n; i++) {
+        GSample *s = &gs_buf[i];
+        fprintf(f, "%u %llx", s->tid, (unsigned long long)s->rip);
+        for (uint32_t k = 0; k < s->n; k++) fprintf(f, " %llx", (unsigned long long)s->lr[k]);
+        fputc('\n', f);
+    }
+    fclose(f);
+    LOG("[gsample] %u samples -> build/gsamples.txt\n", n);
+    return NULL;
+}
+void kernel_guest_sampler_start(void) {
+    static int started;
+    const char *e = getenv("LARECOMP_GUEST_SAMPLE");
+    if (!e || started++) return;
+    pthread_t th;
+    if (!pthread_create(&th, NULL, gs_thread, (void *)e)) pthread_detach(th);
+}
+#else
+void kernel_guest_sampler_start(void) {}
+#endif
