@@ -21,9 +21,19 @@ drawn every time. They stress different work. Recordings and saves aren't distri
 | **Saison Canalside: Water Reflection test** | handheld, screen-search reflections | A camera pan along the canal | 2,093 |
 | **Rogue District: Extended Play, first half** | handheld | A large crowd, then a battle (Pichu against Machop) | 6,880 |
 
-All five use SMAA, ambient occlusion, water reflections and the 60 fps mode, with GPU overlap on. Handheld mode draws
-the game's passes at 2880×1620 inside a 1080p window; docked mode draws them at 1920×1080. That is the only difference
-between the GDR files, and it costs 1.4 ms of GPU a frame.
+All five use SMAA, ambient occlusion, water reflections and the 60 fps mode, with GPU overlap on. The operation mode is
+the only difference between the GDR files, and handheld costs 1.4 ms more GPU a frame on the same scene.
+
+**Why handheld costs more.** In both modes the game draws the same number of pixels: 1920×1080 on screen. Docked, it
+draws 1920×1080 viewports into 1920×1080 targets at render scale 1. Handheld, it draws **1280×720 viewports into the
+same 1920×1080 targets**, and "Match display" scales by 1.5 (`runtime/nvn/output_scale.c` assumes handheld targets
+are 1280×720), so the targets are allocated at 2880×1620 with only their top-left 1920×1080 drawn. (Seen at frame 1500
+with `LARECOMP_COPY_TRACE`: 769 draws at 1920×1080 docked, 761 at 1280×720 handheld.) The extra cost comes from work
+that covers the whole oversized target rather than the drawn part: the water reflection pass runs over all 2880×1620
+(0.30 against 0.16 ms on GDR), and the game's whole-texture copies grow by up to 30%. ZA Recomp's AO and SMAA are
+already cropped to the drawn part. The profiled frames of the two modes total about the same (16.5 against 16.3 ms),
+so **the rest of the 1.4 ms isn't attributed yet** (likely candidates: clears, and cache and memory traffic of the
+larger surfaces). On this laptop docked mode gives the same image for less GPU.
 
 Rogue District is replayed with its game-tick recording and its pacing file. Only the first half is used. A full replay
 drifted in the battle, and **the first half hasn't been checked for drift beyond the screenshots**: the replay does reach
@@ -137,7 +147,8 @@ Run at a 240 Hz vsync and no presentation limit, GPU-bound routes show their rea
 
 1. **On AC the Arc 130T holds 60 fps** on all five routes, with 12–17% of frames past 17 ms in the three newer ones.
 2. **The GPU is the bottleneck everywhere** (render engine 78–94% busy; the render thread always faster than it).
-3. **The settings cost matters as much as the routes:** docked → handheld is +1.4 ms of GPU on the same scene.
+3. **The settings cost matters as much as the routes:** docked → handheld is +1.4 ms of GPU on the same scene, for the
+   same 1080p image (see [why](#the-routes)). On this laptop, docked mode is the cheaper choice.
 4. **The next gains** are in the G-buffer (2–3 ms), lighting (2–3 ms), the GPU idle bubble (1.5–3.4 ms) and the effects
    passes, not in the CPU.
 
