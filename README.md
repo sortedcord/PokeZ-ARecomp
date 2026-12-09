@@ -28,7 +28,7 @@ It is built on **[LAS Recomp](https://github.com/peiikai/LASRecomp)** by Peiikai
 
 > [!NOTE]
 > **This is a fork: Intel Arc iGPU / Linux performance work.** It is [ZA Recomp](https://github.com/Hexveil404/PokeZ-ARecomp)
-> with twelve commits on top (plus this README), made to play Pokémon Legends: Z-A smoothly on a laptop with an **Intel Arc integrated
+> with sixteen commits on top (plus this README), made to play Pokémon Legends: Z-A smoothly on a laptop with an **Intel Arc integrated
 > GPU** under Linux. Everything else is upstream's. It isn't affiliated with upstream and isn't proposed there.
 > Releases and bug reports for the base project belong upstream; this fork has no releases, so
 > [build it from source](#linux-experimental).
@@ -45,7 +45,8 @@ GPU's frame got about a third shorter, and the CPU got some room back.
 | GPU time per frame (game passes) | 20.1 ms | **~13.8 ms** |
 | Crowd compute (3 dispatches a frame) | 6.4 ms | 1.4 ms |
 | Character skinning | 1.2–4.6 ms | 0.1–0.2 ms |
-| CPU, whole process | — | ~10% less |
+| CPU, whole process | — | ~10% less, then another ~12% (prescan chain, render-thread lookups) |
+| Uncapped frame time, Lumiose streets, 1080p, AO off | — | **13.0 ms (77 fps)**, GPU-bound; 14.3 ms (70 fps) with AO |
 
 All numbers come from recorded input replayed on the same save, A/B against the previous commit with the runs
 interleaved, on AC at the GPU's full 2200 MHz.
@@ -68,6 +69,10 @@ Each commit has its own kill switch, and its message gives the measurements.
 | 2.0.2's hot "giant" game functions built at `-O1` instead of `-O0` (the list only had 2.0.0's) | game threads −6%, process −7% | — |
 | GPU profiler: passes named by their real colour and depth targets | diagnostics | — |
 | GLSL dumps carry each shader's hash | diagnostics | — |
+| Render queue: a command list's fences found through a chain of its records, not a walk of the whole frame's stream | submit thread 22% → 9% of a core; process cycles −5.5% | `LARECOMP_PRESCAN_WALK=1` |
+| Five per-draw lookups of the render thread remembered (fragment-shader hash, stencil slots, index scans, image views, vertex-state history) | translation −0.52 ms a frame (−6.5%) | `LARECOMP_FSHASH_MEMO=0`, `LARECOMP_VK_NO_SLOT_MEMO=1`, `LARECOMP_IB_SCAN_MEMO=0`, `LARECOMP_VK_VIEW_MEMO=0` |
+| Shader translator: the straight-line form for shaders with loops and jump tables (shaders kept in the slow state machine 28 → 4) | a crowd compute program 0.56–0.79 → 0.14 ms; GPU −0.6 ms a frame | `LARECOMP_SHADER_FLAT_LOOPS=0` |
+| Developer tools: the game's full call chains, function probes, PGO counters, an uncapped benchmark, per-draw GPU rows | diagnostics | — |
 
 All the rendering changes are limited to **Intel GPUs**: AMD and NVIDIA run exactly as upstream does. The hot-giants
 list applies to any GPU, but only to game version 2.0.2.
@@ -100,6 +105,17 @@ list applies to any GPU, but only to game version 2.0.2.
 
 The depth-in-place change hasn't been run under Vulkan's synchronization validation layer.
 
+### Local only: a profile-guided game library
+
+Built with clang's PGO from a profile of this route: **−11% CPU cycles per frame** (IPC 0.88 → 0.97, total CPU
+293% → 269% of a core). Because the CPU and GPU share one power budget, the GPU's frame got 0.5–1 ms shorter too. The
+profile comes from running the game's own code and matches one game version only, so it isn't in the repository;
+[the notes](docs/arc-igpu-optimization.md#local-only-not-committed) give the recipe.
+
+**The full write-up:** [docs/arc-igpu-optimization.md](docs/arc-igpu-optimization.md) covers how everything was
+measured, where the frame goes (CPU threads, top-down counters, GPU passes), everything that didn't pay off, the
+local-only tools (naming the game's hot code, its scene settings and file paths), and the roads not yet taken.
+
 ### Tried and dropped (measured, no gain)
 
 - Narrower barriers between passes: 0.4 ms of GPU work, but no shorter frames.
@@ -109,6 +125,13 @@ The depth-in-place change hasn't been run under Vulkan's synchronization validat
 - Keeping every guest register in host registers: no change, because the game threads wait on memory, not registers.
 - `-O2` for the game code: −5% CPU. It's left at upstream's `-O1`, because changing it makes everyone recompile.
 - A hand-written lighting shader: estimated at ≤0.2 ms, and it would mean shipping code derived from the game's.
+- Vulkan 1.4-era extensions: Z-A never uses 8-bit indices, and writing descriptor sets costs no more than reusing
+  them, so push descriptors can't help. There's no steady-state texture uploading for host image copy to speed up.
+- Huge pages for the game code and guest memory: 1–2% at best, limited by memory fragmentation.
+- Fewer submissions a frame, or 21% fewer recorder packets: no CPU saved, because the driver's cost is per draw.
+- `-O2` + PGO + ThinLTO: worse than PGO at `-O1`, because the code got bigger.
+- Draw distance and population: draw distance doesn't change what Lumiose loads. Shorter streaming distances save
+  3–17% CPU, but at the cost of an emptier city, so they aren't used.
 
 
 ## Contents
