@@ -39,14 +39,19 @@ On an **Intel Arc 130T** (Core Ultra 5 225H laptop, Arch Linux, Mesa 26.2 ANV), 
 ambient occlusion and water reflections on went from **~41 fps to a steady 60 fps on AC**, with the same settings. The
 GPU's frame got about a third shorter, and the CPU got some room back.
 
-| | Upstream (`pokemon-za` at fefec26) | This fork |
-|---|---|---|
-| Lumiose wild area, 1080p, AO + SMAA + water | ~41 fps | **60 fps**, 1% lows ~59 |
-| GPU time per frame (game passes) | 20.1 ms | **~13.8 ms** |
-| Crowd compute (3 dispatches a frame) | 6.4 ms | 1.4 ms |
-| Character skinning | 1.2–4.6 ms | 0.1–0.2 ms |
-| CPU, whole process | — | ~10% less, then another ~12% (prescan chain, render-thread lookups) |
-| Uncapped frame time, Lumiose streets, 1080p docked, AO on (seconds 30–56) | — | **13.8 ms (72.6 fps)**, GPU-bound; 13.0 ms (77 fps) over the whole route (not yet re-measured with AO off) |
+| | Upstream (`pokemon-za` at fefec26) | This fork | This fork + local PGO build ⚡ |
+|---|---|---|---|
+| Lumiose wild area, 1080p, AO + SMAA + water | ~41 fps | **60 fps**, 1% lows ~59 | 60 fps |
+| GPU time per frame (game passes) | 20.1 ms | **~13.8 ms** | ⚡ **12.9–13.4 ms** |
+| Crowd compute (3 dispatches a frame) | 6.4 ms | 1.4 ms | — |
+| Character skinning | 1.2–4.6 ms | 0.1–0.2 ms | — |
+| CPU, whole process | — | ~10% less, then another ~12% (prescan chain, render-thread lookups) | ⚡ **another −11% cycles a frame** (190 → 169 M; 2.93 → 2.69 cores busy) |
+| Uncapped frame time, Lumiose streets, 1080p docked, AO on (seconds 30–56) | — | not measured without PGO | ⚡ **13.8 ms (72.6 fps)**, GPU-bound; 13.0 ms (77 fps) over the whole route |
+
+⚡ **Measured with a local profile-guided (PGO) build of the game code, which isn't in this repository** (it comes from
+running the game's own code and fits one game version only; [how it's built](docs/arc-igpu-optimization.md#local-only-not-committed)).
+A build from the repository alone gets the "This fork" column. The PGO build's GPU time is shorter too, because the CPU
+and GPU share one power budget on this chip. "—": not affected by PGO, or not measured.
 
 All numbers come from recorded input replayed on the same save, A/B against the previous commit with the runs
 interleaved, on AC at the GPU's full 2200 MHz.
