@@ -2634,6 +2634,8 @@ static void translate_globals_set(void) {
     // (translate.c maxwell_nan_ops) min / max / saturate as NMin / NMax / NClamp: Intel GPUs (LARECOMP_SHADER_NAN_OPS)
     extern bool maxwell_nan_ops;
     maxwell_nan_ops = g_vk.props.vendorID == 0x8086;
+    extern bool maxwell_flat_loops;  // (translate.c glsl_flatten: loops in the straight-line form; LARECOMP_SHADER_FLAT_LOOPS)
+    maxwell_flat_loops = g_vk.props.vendorID == 0x8086;
     // (translate.c maxwell_rsc_spec) the render-scale helpers behind RSC_ON: Intel GPUs (LARECOMP_SHADER_RSC_SPEC)
     extern bool maxwell_rsc_spec;
     maxwell_rsc_spec = g_vk.props.vendorID == 0x8086;
