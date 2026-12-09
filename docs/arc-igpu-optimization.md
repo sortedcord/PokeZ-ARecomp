@@ -24,6 +24,21 @@ Pokémon Legends: Z-A 2.0.2. The README's [fork section](../README.md#what-this-
 
 All the new switches are listed in [dev-tools.md](dev-tools.md#debug-switches).
 
+## Four-route replay suite
+
+The results below come from the original GDR route, not an average across the suite. For new changes, keep GDR as the baseline and also test the route that exercises the affected work. Saves, recordings and pacing files stay local; this is a test plan, not a bundled benchmark.
+
+| Route | What to measure | Replay check before using the numbers |
+|---|---|---|
+| **Original GDR / Lumiose baseline** | Streets and wild area; compare translation time, GPU busy time and cycles per frame with earlier runs. | Established A/B route. Keep the original save, settings and measurement window. |
+| **Centrico Plaza: Mega Shard Blasting Run** | City traversal with little idle time, Pokémon attacks and shard effects. Last input ends at presented frame 4,069. | Replayed, but drift not confirmed or ruled out. Check the first turn, attack target and shard hit. |
+| **Saison Canalside: Water Reflection test** | Water reflections during a camera pan, with screen-search reflections enabled. Last input ends at presented frame 2,093. | Player confirmed the same canal landmarks and final view. Visual check only, not a pixel comparison. |
+| **Rogue District: Extended Play** | Dense crowd followed by a cutscene and battle. Compare these phases separately, not as a single mean. | The full route drifted in battle, including on the pacing-aware re-recording. A first-half cut keeps 6,880 of 13,761 pacing frames; its endpoint has **not** been verified. Do not use the battle for matched A/B results yet. |
+
+For each A/B pair, start both runs from fresh copies of the **same frozen save**. Keep settings, cache warm-up and power source matched except for the change under test. Log the route, variant and measured frame range with the result. If the camera, target or action diverges, discard the unmatched segment rather than crediting the change for rendering a different scene.
+
+The baseline, Mega Shard and Saison inputs use **presented frame numbers** (`LARECOMP_INPUT=@file`), not simulation ticks. Changing the FPS cap or pacing can move an attack to a different point in the simulation. For Rogue's pacing-aware take, use `LARECOMP_REPLAY` with the matching `.pace` file beside it and the recorded `LARECOMP_CLOCK_START`. This replays the recorded simulation steps but does not guarantee identical battle behavior. The shortened take is a variant of Rogue, not a fifth route.
+
 ## Where the time goes (Lumiose, 1080p, 60 fps, on AC)
 
 **CPU**, about 2.9 cores busy in total:
