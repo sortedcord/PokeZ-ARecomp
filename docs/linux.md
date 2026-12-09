@@ -45,6 +45,17 @@ features, the game falls back to FSR 2 (FSR 3.1 on Windows) and logs why. `LAREC
 without changing the saved setting. FSR 4 currently receives neutral depth (the provider cannot use PokeZ's D32S8
 depth directly), so depth-based disocclusion is left to the model's color/motion-vector path.
 
+### Intel XeSS 3 Super Resolution (native Linux status)
+
+XeSS-SR is not available in the native Linux build. The [Intel XeSS 3 SDK](https://github.com/intel/xess/tree/main/bin)
+includes a Vulkan sample, but its XeSS runtime is a Windows DLL. The [XeSS XMX Linux project](https://github.com/HHHHanasak1/xess-xmx-linux)
+recognizes Arrow Lake-H (`8086:7d51`), but runs the DLL inside Proton; its Vulkan layer is not a standalone upscaler
+for native applications. Installing that layer alone won't enable XeSS in ZA Recomp.
+
+Before exposing an XeSS option, validate a native x86-64 provider on the Arc 130T: create a Vulkan XeSS context,
+upscale a frame using color, motion vectors, depth and jitter, and verify the output. Until then, use FSR 2 for
+native temporal upscaling. No XeSS performance figures are available for this build.
+
 ## Building from source
 Ubuntu / Debian packages (other distributions: the same libraries under their names). SDL3 must be 3.4 or newer
 (LAS Recomp loads and saves PNGs through it); where the distribution ships an older one (Debian 13 has 3.2), build SDL3
