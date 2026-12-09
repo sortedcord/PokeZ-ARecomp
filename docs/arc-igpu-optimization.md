@@ -24,13 +24,13 @@ Pokémon Legends: Z-A 2.0.2. The README's [fork section](../README.md#what-this-
 
 All the new switches are listed in [dev-tools.md](dev-tools.md#debug-switches).
 
-## Four-route replay suite
+## Replay suite (four routes, five configurations)
 
-The results below come from the original GDR route, not an average across the suite. For new changes, keep GDR as the baseline and also test the route that exercises the affected work. Saves, recordings and pacing files stay local; this is a test plan, not a bundled benchmark.
+The profile sections below come from the original GDR route, not an average across the suite; [benchmarks.md](benchmarks.md) has the measured results for all of them. For new changes, keep GDR as the baseline and also test the route that exercises the affected work. Saves, recordings and pacing files stay local; this is a test plan, not a bundled benchmark.
 
 | Route | What to measure | Replay check before using the numbers |
 |---|---|---|
-| **Original GDR / Lumiose baseline** | Streets and wild area; compare translation time, GPU busy time and cycles per frame with earlier runs. | Established A/B route. Keep the original save, settings and measurement window. |
+| **Original GDR / Lumiose baseline** | Streets and wild area; compare translation time, GPU busy time and cycles per frame with earlier runs. | Established A/B route. Its settings file is **docked**, the others are **handheld** (+1.4 ms of GPU on the same scene), so run it docked for history and also handheld when comparing with the other routes. |
 | **Centrico Plaza: Mega Shard Blasting Run** | City traversal with little idle time, Pokémon attacks and shard effects. Last input ends at presented frame 4,069. | Replayed, but drift not confirmed or ruled out. Check the first turn, attack target and shard hit. |
 | **Saison Canalside: Water Reflection test** | Water reflections during a camera pan, with screen-search reflections enabled. Last input ends at presented frame 2,093. | Player confirmed the same canal landmarks and final view. Visual check only, not a pixel comparison. |
 | **Rogue District: Extended Play** | Dense crowd followed by a cutscene and battle. Compare these phases separately, not as a single mean. | The full route drifted in battle, including on the pacing-aware re-recording. A first-half cut keeps 6,880 of 13,761 pacing frames; its endpoint has **not** been verified. Do not use the battle for matched A/B results yet. |
@@ -73,8 +73,10 @@ The "1.7–3.2 ms depth-only pass" in the per-pass profile turned out to be **GP
 nothing. The GPU was waiting for the render thread to submit the next batch: the start of the 830-draw G-buffer pass.
 Uncapped, that idle time almost disappears (~0.8 ms), because the CPU runs ahead of the GPU.
 
-**Uncapped, with every change here** (PGO library, AO off): 77 fps, a **13.0 ms** frame. It's GPU-bound, with 11.2 ms
-busy. With AO it's 70 fps (14.3 ms). Before the translator change it was 75 / 68.7 fps.
+**Uncapped, with every change here** (PGO library), in seconds 30–56 of the GDR route: AO off 77 fps (a **13.0 ms**
+frame, GPU-bound, 11.2 ms busy); AO on 70 fps (14.3 ms), re-measured later at **72.6 fps (13.8 ms)**. Before the
+translator change it was 75 / 68.7 fps. The whole-route average with AO on is 77 fps. Per-route numbers, and a
+same-settings control, are in [benchmarks.md](benchmarks.md).
 
 ## What paid off
 

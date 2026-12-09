@@ -46,10 +46,27 @@ GPU's frame got about a third shorter, and the CPU got some room back.
 | Crowd compute (3 dispatches a frame) | 6.4 ms | 1.4 ms |
 | Character skinning | 1.2–4.6 ms | 0.1–0.2 ms |
 | CPU, whole process | — | ~10% less, then another ~12% (prescan chain, render-thread lookups) |
-| Uncapped frame time, Lumiose streets, 1080p, AO off | — | **13.0 ms (77 fps)**, GPU-bound; 14.3 ms (70 fps) with AO |
+| Uncapped frame time, Lumiose streets, 1080p, AO on (seconds 30–56) | — | **13.8 ms (72.6 fps)**, GPU-bound; 13.0 ms (77 fps) over the whole route |
 
 All numbers come from recorded input replayed on the same save, A/B against the previous commit with the runs
 interleaved, on AC at the GPU's full 2200 MHz.
+
+### Benchmarks on five replayed routes
+
+Every route holds **~59–60 fps on AC** (capped), and the GPU is the limit on all of them (render engine 78–94% busy;
+the translation thread always faster):
+
+| Route | FPS | Frames past 17 ms | GPU busy / frame | CPU (cores) |
+|---|---|---|---|---|
+| Lumiose, original route (docked) | 59.9 | <1% | 11.4 ms | 2.7 |
+| The same route, handheld settings | 59.8 | <1% | 12.8 ms | 2.7 |
+| Centrico Plaza: Mega Shard Blasting Run | 59.4 | 12% | 13.8 ms | 3.0 |
+| Saison Canalside: Water Reflection test | 58.9 | 16% | 13.8 ms | 2.7 |
+| Rogue District: Extended Play (crowd and battle, first half) | 59.0 | 16% | 14.4 ms | 3.0 |
+
+The full tables (frame-time percentiles, per-pass GPU time, threads, power, uncapped headroom, what could not be
+measured) are in [docs/benchmarks.md](docs/benchmarks.md). The measurements include a local profile-guided build of the
+game code (about 11% less CPU) that isn't in this repository.
 
 ### The changes
 
