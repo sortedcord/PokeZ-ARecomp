@@ -28,7 +28,7 @@ It is built on **[LAS Recomp](https://github.com/peiikai/LASRecomp)** by Peiikai
 
 > [!NOTE]
 > **This is a fork: Intel Arc iGPU / Linux performance work.** It is [ZA Recomp](https://github.com/Hexveil404/PokeZ-ARecomp)
-> with sixteen commits on top (plus this README), made to play Pokémon Legends: Z-A smoothly on a laptop with an **Intel Arc integrated
+> with performance changes on top, made to play Pokémon Legends: Z-A smoothly on a laptop with an **Intel Arc integrated
 > GPU** under Linux. Everything else is upstream's. It isn't affiliated with upstream and isn't proposed there.
 > Releases and bug reports for the base project belong upstream; this fork has no releases, so
 > [build it from source](#linux-experimental).
